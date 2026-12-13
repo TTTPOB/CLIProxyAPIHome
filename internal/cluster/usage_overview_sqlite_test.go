@@ -65,11 +65,11 @@ func TestSQLiteOverviewModelRankings(t *testing.T) {
 			recordQuery := usageObservabilityOverviewRecordQuery(q)
 			wantModels, errModels := usageObservabilityAggregateItemsSQL(db, recordQuery, "model", "request_count", "desc", 10)
 			wantEfficiency, errEfficiency := usageObservabilityAggregateItemsSQL(db, recordQuery, "model", "total_tokens", "desc", 10)
-			models, efficiency, errRank := usageObservabilityModelRankingsSQLite(db, recordQuery)
+			overview, errRank := repo.UsageObservabilityOverview(t.Context(), q)
 			if errModels != nil || errEfficiency != nil || errRank != nil {
 				t.Fatalf("ranking errors: %v, %v, %v", errModels, errEfficiency, errRank)
 			}
-			if !reflect.DeepEqual(models, wantModels) || !reflect.DeepEqual(efficiency, wantEfficiency) {
+			if !reflect.DeepEqual(overview.Top.Models, wantModels) || !reflect.DeepEqual(overview.ModelEfficiency, wantEfficiency) {
 				t.Fatal("combined model rankings differ from independent queries")
 			}
 			if name == "full" && (len(wantModels) != 10 || len(wantEfficiency) != 10 || reflect.DeepEqual(wantModels, wantEfficiency)) {
