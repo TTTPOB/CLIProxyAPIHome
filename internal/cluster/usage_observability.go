@@ -987,9 +987,7 @@ func usageObservabilityTotalsSQL(db *gorm.DB, query UsageObservabilityRecordQuer
 		distinctAuthIndexes := usageObservabilityNarrowUsageScope(db.Table("usage"), query).
 			Select(`DISTINCT "usage"."auth_index" AS auth_index`)
 		if errCount := db.Table(`(?) AS "usage"`, distinctAuthIndexes).
-			Joins(`LEFT JOIN "auth" AS "auth_uuid" ON "auth_uuid"."deleted_at" IS NULL AND "auth_uuid"."uuid" = "usage"."auth_index"`).
-			Joins(`LEFT JOIN "auth" AS "auth_by_index" ON "auth_uuid"."uuid" IS NULL AND "auth_by_index"."deleted_at" IS NULL AND "auth_by_index"."index" = "usage"."auth_index"`).
-			Joins(`LEFT JOIN "auth" AS "auth_by_id" ON "auth_uuid"."uuid" IS NULL AND "auth_by_index"."uuid" IS NULL AND "auth_by_id"."deleted_at" IS NULL AND "auth_by_id"."id" = "usage"."auth_index"`).
+			Joins(usageObservabilityAuthJoins).
 			Select(`COUNT(DISTINCT NULLIF(` + usageObservabilitySQLCredentialID() + `, ''))`).
 			Scan(&row.ActiveCredentialCount).Error; errCount != nil {
 			return UsageObservabilityTotals{}, usageObservabilityOverviewBounds{}, errCount
@@ -1870,9 +1868,7 @@ func usageObservabilityAggregateBaseQuery(db *gorm.DB, query UsageObservabilityR
 			Joins(`LEFT JOIN "user" ON "user"."id" = COALESCE("billing_charge"."user_id", "api_key"."user_id")`)
 	case "credential":
 		scope = scope.
-			Joins(`LEFT JOIN "auth" AS "auth_uuid" ON "auth_uuid"."deleted_at" IS NULL AND "auth_uuid"."uuid" = "usage"."auth_index"`).
-			Joins(`LEFT JOIN "auth" AS "auth_by_index" ON "auth_uuid"."uuid" IS NULL AND "auth_by_index"."deleted_at" IS NULL AND "auth_by_index"."index" = "usage"."auth_index"`).
-			Joins(`LEFT JOIN "auth" AS "auth_by_id" ON "auth_uuid"."uuid" IS NULL AND "auth_by_index"."uuid" IS NULL AND "auth_by_id"."deleted_at" IS NULL AND "auth_by_id"."id" = "usage"."auth_index"`)
+			Joins(usageObservabilityAuthJoins)
 	}
 	return usageObservabilityApplyUsageFilters(scope, query).
 		Select(usageObservabilityAggregateBaseSelect(groupBy))
@@ -1919,9 +1915,7 @@ func usageObservabilityCredentialAggregateGroupedQuery(db *gorm.DB, query UsageO
 	// Alias the pre-aggregated rows as "usage" so the shared auth join and identity
 	// expressions resolve against the raw auth_index column unchanged.
 	return db.Table(`(?) AS "usage"`, preAggregated).
-		Joins(`LEFT JOIN "auth" AS "auth_uuid" ON "auth_uuid"."deleted_at" IS NULL AND "auth_uuid"."uuid" = "usage"."auth_index"`).
-		Joins(`LEFT JOIN "auth" AS "auth_by_index" ON "auth_uuid"."uuid" IS NULL AND "auth_by_index"."deleted_at" IS NULL AND "auth_by_index"."index" = "usage"."auth_index"`).
-		Joins(`LEFT JOIN "auth" AS "auth_by_id" ON "auth_uuid"."uuid" IS NULL AND "auth_by_index"."uuid" IS NULL AND "auth_by_id"."deleted_at" IS NULL AND "auth_by_id"."id" = "usage"."auth_index"`).
+		Joins(usageObservabilityAuthJoins).
 		Select(usageObservabilityCredentialAggregateSelect()).
 		Group(idExpr)
 }
@@ -2398,6 +2392,17 @@ func usageObservabilityAggregateSQLOrder(metric string, direction string) string
 	return metricColumn + " " + sortDirection + ", last_used_at DESC, aggregate_label ASC"
 }
 
+// Match resolveQuotaCredentialByAuthIndex: prefer UUID, then index, then ID.
+// Resolve each legacy alias once, or a single request can inflate multiple groups.
+const usageObservabilityAuthJoins = `LEFT JOIN "auth" AS "auth_uuid"
+	ON "auth_uuid"."deleted_at" IS NULL AND "auth_uuid"."uuid" = NULLIF("usage"."auth_index", '')
+	LEFT JOIN "auth" AS "auth_by_index" ON "auth_uuid"."uuid" IS NULL
+		AND "auth_by_index"."index" = "usage"."auth_index"
+		AND "auth_by_index"."uuid" IN (SELECT MIN("uuid") FROM "auth" WHERE "deleted_at" IS NULL AND "index" <> '' GROUP BY "index")
+	LEFT JOIN "auth" AS "auth_by_id" ON "auth_uuid"."uuid" IS NULL AND "auth_by_index"."uuid" IS NULL
+		AND "auth_by_id"."id" = "usage"."auth_index"
+		AND "auth_by_id"."uuid" IN (SELECT MIN("uuid") FROM "auth" WHERE "deleted_at" IS NULL AND "id" <> '' GROUP BY "id")`
+
 func usageObservabilitySQLAuthUUID() string {
 	return `COALESCE("auth_uuid"."uuid", "auth_by_index"."uuid", "auth_by_id"."uuid")`
 }
@@ -2524,9 +2529,7 @@ func usageObservabilityRecordScope(scope *gorm.DB, query UsageObservabilityRecor
 		Joins(`LEFT JOIN "billing_charge" ON "billing_charge"."usage_id" = "usage"."id"`).
 		Joins(`LEFT JOIN "api_key" ON "api_key"."api_key" = "usage"."api_key"`).
 		Joins(`LEFT JOIN "user" ON "user"."id" = COALESCE("billing_charge"."user_id", "api_key"."user_id")`).
-		Joins(`LEFT JOIN "auth" AS "auth_uuid" ON "auth_uuid"."deleted_at" IS NULL AND "auth_uuid"."uuid" = "usage"."auth_index"`).
-		Joins(`LEFT JOIN "auth" AS "auth_by_index" ON "auth_uuid"."uuid" IS NULL AND "auth_by_index"."deleted_at" IS NULL AND "auth_by_index"."index" = "usage"."auth_index"`).
-		Joins(`LEFT JOIN "auth" AS "auth_by_id" ON "auth_uuid"."uuid" IS NULL AND "auth_by_index"."uuid" IS NULL AND "auth_by_id"."deleted_at" IS NULL AND "auth_by_id"."id" = "usage"."auth_index"`)
+		Joins(usageObservabilityAuthJoins)
 	return usageObservabilityApplyRecordFilters(scope, query)
 }
 

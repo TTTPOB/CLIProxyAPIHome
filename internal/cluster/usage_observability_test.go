@@ -1571,6 +1571,41 @@ func TestUsageObservabilityHealthStatusContract(t *testing.T) {
 	}
 }
 
+func TestUsageObservabilityOverviewResolvesCredentialOnce(t *testing.T) {
+	repo, closeRepo := newBillingTestRepository(t, t.Context())
+	defer closeRepo()
+	db, errDB := repo.database()
+	if errDB != nil {
+		t.Fatal(errDB)
+	}
+	auths := []AuthRecord{
+		{UUID: "b", Index: "shared-index", ID: "shared-id", AuthJSON: JSONB(`{}`)},
+		{UUID: "a", Index: "shared-index", ID: "shared-id", AuthJSON: JSONB(`{}`)},
+		{UUID: "c", AuthJSON: JSONB(`{}`)},
+	}
+	if errCreate := db.Create(&auths).Error; errCreate != nil {
+		t.Fatal(errCreate)
+	}
+	for i, key := range []string{"shared-index", "shared-id", "a", ""} {
+		at := time.Date(2026, 1, 1, 0, i, 0, 0, time.UTC)
+		row := UsageRecord{Timestamp: at, CreatedAt: at, AuthIndex: key, LatencyMS: int64(10 - i), PayloadJSON: JSONB(`{}`)}
+		if errCreate := db.Create(&row).Error; errCreate != nil {
+			t.Fatal(errCreate)
+		}
+	}
+	overview, errOverview := repo.UsageObservabilityOverview(t.Context(), UsageObservabilityOverviewQuery{})
+	if errOverview != nil {
+		t.Fatal(errOverview)
+	}
+	groups := overview.Top.Credentials
+	if overview.Totals.ActiveCredentialCount != 1 || len(groups) != 2 || groups[0].ID != "a" || groups[0].RequestCount != 3 || groups[1].ID != "unknown" || groups[1].RequestCount != 1 {
+		t.Fatalf("want one active credential with 3 requests and 1 unknown, got %d active and %+v", overview.Totals.ActiveCredentialCount, groups)
+	}
+	if groups[0].P95LatencyMS == nil || *groups[0].P95LatencyMS != 10 {
+		t.Error("credential P95 must include all aliases")
+	}
+}
+
 func TestUsageObservabilityOverviewLegacyRows(t *testing.T) {
 	repo, closeRepo := newBillingTestRepository(t, t.Context())
 	defer closeRepo()
