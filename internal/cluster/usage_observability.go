@@ -874,12 +874,12 @@ func (r *Repository) UsageObservabilityOverview(ctx context.Context, query Usage
 		}
 		return overview, nil
 	}
-	modelEfficiency, errModelEfficiency := usageObservabilityAggregateItemsSQL(db, recordQuery, "model", "total_tokens", "desc", 10)
+	models, modelEfficiency, errModelEfficiency := usageObservabilityModelRankingsSQLite(db, recordQuery)
 	if errModelEfficiency != nil {
 		return UsageObservabilityOverview{}, errModelEfficiency
 	}
 	overview.ModelEfficiency = modelEfficiency
-	top, errTop := usageObservabilityTopSQL(db, recordQuery)
+	top, errTop := usageObservabilityTopSQL(db, recordQuery, models)
 	if errTop != nil {
 		return UsageObservabilityOverview{}, errTop
 	}
@@ -1538,7 +1538,55 @@ func usageObservabilityTimezoneOffsetSeconds(location *time.Location, query Usag
 	return offset
 }
 
-func usageObservabilityTopSQL(db *gorm.DB, query UsageObservabilityRecordQuery) (UsageObservabilityTopGroups, error) {
+// Share grouped model rows between the request and token rankings. Only the
+// union of their winners needs a second pass for exact latency percentiles.
+func usageObservabilityModelRankingsSQLite(db *gorm.DB, query UsageObservabilityRecordQuery) ([]UsageObservabilityAggregateItem, []UsageObservabilityAggregateItem, error) {
+	grouped := db.Table("(?) AS scoped", usageObservabilityAggregateBaseQuery(db, query, "model")).
+		Select(usageObservabilityAggregateSQLSelect(false)).Group("scoped.aggregate_id")
+	byRequests := db.Table("model_aggregate AS scoped").Select("0 AS efficiency, scoped.*").
+		Order(usageObservabilityPreAggregatedSQLOrder("request_count", "desc")).Limit(10)
+	byTokens := db.Table("model_aggregate AS scoped").Select("1 AS efficiency, scoped.*").
+		Order(usageObservabilityPreAggregatedSQLOrder("total_tokens", "desc")).Limit(10)
+	// Materialize grouped rows, not raw usage. SQLite needs subquery aliases on
+	// the ordered, limited arms of a compound SELECT.
+	statement := `WITH model_aggregate AS MATERIALIZED (?),
+		by_requests AS (?), by_tokens AS (?)
+		SELECT * FROM (SELECT * FROM by_requests UNION ALL SELECT * FROM by_tokens) AS ranked
+		ORDER BY efficiency, CASE WHEN efficiency THEN accounting_total_tokens ELSE request_count END DESC,
+			last_used_at DESC, aggregate_label ASC`
+	var rows []struct {
+		Efficiency bool                           `gorm:"column:efficiency"`
+		Row        usageObservabilityAggregateRow `gorm:"embedded"`
+	}
+	if errScan := db.Raw(statement, grouped, byRequests, byTokens).Scan(&rows).Error; errScan != nil {
+		return nil, nil, errScan
+	}
+
+	// Only calculate P95 for the union of both lists' selected models.
+	selected := make([]usageObservabilityAggregateRow, 0, len(rows))
+	for index := range rows {
+		selected = append(selected, rows[index].Row)
+	}
+	p95Values, errP95 := usageObservabilityAggregateP95Values(db, query, "model", usageObservabilityAggregateRowIDs(selected))
+	if errP95 != nil {
+		return nil, nil, errP95
+	}
+	models := make([]UsageObservabilityAggregateItem, 0, 10)
+	efficiency := make([]UsageObservabilityAggregateItem, 0, 10)
+	for index := range rows {
+		row := &rows[index]
+		row.Row.P95LatencyMS = p95Values[row.Row.AggregateID]
+		item := usageObservabilityAggregateItemFromRow(&row.Row, "model")
+		if row.Efficiency {
+			efficiency = append(efficiency, item)
+		} else {
+			models = append(models, item)
+		}
+	}
+	return models, efficiency, nil
+}
+
+func usageObservabilityTopSQL(db *gorm.DB, query UsageObservabilityRecordQuery, models []UsageObservabilityAggregateItem) (UsageObservabilityTopGroups, error) {
 	users, errUsers := usageObservabilityAggregateItemsSQL(db, query, "user", "request_count", "desc", 10)
 	if errUsers != nil {
 		return UsageObservabilityTopGroups{}, errUsers
@@ -1554,10 +1602,6 @@ func usageObservabilityTopSQL(db *gorm.DB, query UsageObservabilityRecordQuery) 
 	providers, errProviders := usageObservabilityAggregateItemsSQL(db, query, "provider", "request_count", "desc", 10)
 	if errProviders != nil {
 		return UsageObservabilityTopGroups{}, errProviders
-	}
-	models, errModels := usageObservabilityAggregateItemsSQL(db, query, "model", "request_count", "desc", 10)
-	if errModels != nil {
-		return UsageObservabilityTopGroups{}, errModels
 	}
 	endpoints, errEndpoints := usageObservabilityAggregateItemsSQL(db, query, "endpoint", "request_count", "desc", 10)
 	if errEndpoints != nil {

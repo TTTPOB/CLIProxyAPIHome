@@ -1,0 +1,80 @@
+package cluster
+
+import (
+	"context"
+	"path/filepath"
+	"reflect"
+	"testing"
+	"time"
+)
+
+func sqliteModelRankingsFixture(t testing.TB, n int) (*Repository, UsageObservabilityOverviewQuery) {
+	t.Helper()
+	ctx := context.Background()
+	db, errOpen := OpenSQLite(ctx, filepath.Join(t.TempDir(), "home.db"))
+	if errOpen != nil {
+		t.Fatal(errOpen)
+	}
+	sqlDB, errDB := db.DB()
+	if errDB != nil {
+		t.Fatal(errDB)
+	}
+	t.Cleanup(func() {
+		if errClose := sqlDB.Close(); errClose != nil {
+			t.Error(errClose)
+		}
+	})
+	if errMigrate := AutoMigrate(db); errMigrate != nil {
+		t.Fatal(errMigrate)
+	}
+	start := time.Date(2025, 5, 1, 0, 0, 0, 0, time.UTC)
+	end := start.Add(24 * time.Hour)
+	// Twenty common cheap models; twenty rare expensive models. Vary latency
+	// independently, and include fully invalid latencies and tied ranking keys.
+	if errSeed := db.Exec(`WITH RECURSIVE seq(n) AS (SELECT 0 WHERE ? > 0 UNION ALL SELECT n+1 FROM seq WHERE n+1 < ?)
+		INSERT INTO usage(timestamp, created_at, payload, model, provider, auth_index, auth_type, endpoint, home_ip, failed, fail_status_code, latency_ms, total_tokens, input_tokens)
+		SELECT ?, ?, '{}', CASE WHEN n%100 = 0 THEN '' WHEN n%100 = 1 THEN ' ' WHEN n%100 < 80 THEN printf('cheap-%02d', n%20) ELSE printf('expensive-%02d', n%20) END,
+			printf('provider-%d', n%3), printf('auth-%d', n%11), 'oauth', printf('/endpoint-%d', n%4), '192.0.2.1',
+			n%13=0, CASE WHEN n%13=0 THEN 429 ELSE 0 END,
+			CASE WHEN n%20=3 OR n%13=0 THEN -1 ELSE n%31 END, CASE WHEN n%100 < 80 THEN 10 ELSE 500+n%20 END, 5
+		FROM seq`, n, n, start, start).Error; errSeed != nil {
+		t.Fatal(errSeed)
+	}
+	return NewRepository(db), UsageObservabilityOverviewQuery{From: &start, To: &end, Interval: "hour", Timezone: "UTC"}
+}
+
+func TestSQLiteOverviewModelRankings(t *testing.T) {
+	repo, query := sqliteModelRankingsFixture(t, 1_000)
+	filtered := query
+	filtered.Provider = "provider-1"
+	filtered.Endpoint = "/endpoint-0"
+	filtered.HomeIP = "192.0.2.1"
+	filtered.CredentialType = "oauth"
+	missing := query
+	missing.Model = "not-a-model"
+	halfOpen := query
+	halfOpen.To = halfOpen.From
+	for name, q := range map[string]UsageObservabilityOverviewQuery{
+		"full": query, "filtered": filtered, "empty": missing, "half-open": halfOpen, "implicit-bounds": {Interval: "hour", Timezone: "UTC"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			db, errDB := repo.database()
+			if errDB != nil {
+				t.Fatal(errDB)
+			}
+			recordQuery := usageObservabilityOverviewRecordQuery(q)
+			wantModels, errModels := usageObservabilityAggregateItemsSQL(db, recordQuery, "model", "request_count", "desc", 10)
+			wantEfficiency, errEfficiency := usageObservabilityAggregateItemsSQL(db, recordQuery, "model", "total_tokens", "desc", 10)
+			models, efficiency, errRank := usageObservabilityModelRankingsSQLite(db, recordQuery)
+			if errModels != nil || errEfficiency != nil || errRank != nil {
+				t.Fatalf("ranking errors: %v, %v, %v", errModels, errEfficiency, errRank)
+			}
+			if !reflect.DeepEqual(models, wantModels) || !reflect.DeepEqual(efficiency, wantEfficiency) {
+				t.Fatal("combined model rankings differ from independent queries")
+			}
+			if name == "full" && (len(wantModels) != 10 || len(wantEfficiency) != 10 || reflect.DeepEqual(wantModels, wantEfficiency)) {
+				t.Fatal("fixture must exercise distinct top-10 lists")
+			}
+		})
+	}
+}

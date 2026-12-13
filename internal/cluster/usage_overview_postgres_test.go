@@ -117,7 +117,11 @@ func TestUsageObservabilityOverviewPostgres(t *testing.T) {
 				t.Fatalf("nonempty overview executed %d queries, want 11", counter.count)
 			}
 			recordQuery := usageObservabilityOverviewRecordQuery(query)
-			wantTop, errTop := usageObservabilityTopSQL(db, recordQuery)
+			wantModels, errModels := usageObservabilityAggregateItemsSQL(db, recordQuery, "model", "request_count", "desc", 10)
+			if errModels != nil {
+				t.Fatal(errModels)
+			}
+			wantTop, errTop := usageObservabilityTopSQL(db, recordQuery, wantModels)
 			if errTop != nil {
 				t.Fatal(errTop)
 			}
