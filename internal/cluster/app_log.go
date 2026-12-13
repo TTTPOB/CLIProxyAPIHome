@@ -116,7 +116,7 @@ func (r *Repository) DeleteAppLogs(ctx context.Context) (int64, error) {
 
 // ListAppLogs returns application log records from the database.
 func (r *Repository) ListAppLogs(ctx context.Context, opts AppLogQuery) (AppLogQueryResult, error) {
-	db, errDB := r.database()
+	db, errDB := r.observabilityDatabase()
 	if errDB != nil {
 		return AppLogQueryResult{}, errDB
 	}

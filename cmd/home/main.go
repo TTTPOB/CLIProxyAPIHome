@@ -297,6 +297,18 @@ func run() int {
 		log.Infof("database export completed config_bytes=%d auth_files=%d", stats.ConfigBytes, stats.AuthFiles)
 		return 0
 	}
+	observabilityPool, errObservability := repo.OpenObservabilityPool(runCtx)
+	if errObservability != nil {
+		log.Errorf("failed to open observability database: %v", errObservability)
+		return 1
+	}
+	if observabilityPool != nil {
+		defer func() {
+			if errClosePool := observabilityPool.Close(); errClosePool != nil {
+				log.Warnf("failed to close observability database: %v", errClosePool)
+			}
+		}()
+	}
 	if _, errEnsureLifecycle := repo.EnsureLifecycleConfig(runCtx, nodeCfg.HeartbeatTimeout); errEnsureLifecycle != nil {
 		log.Errorf("failed to initialize lifecycle configuration: %v", errEnsureLifecycle)
 		return 1

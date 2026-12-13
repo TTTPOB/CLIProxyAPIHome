@@ -552,7 +552,7 @@ func (r *Repository) GetBillingModelPriceImportOperation(ctx context.Context, id
 }
 
 func (r *Repository) GetBillingTierDiagnostics(ctx context.Context) (BillingTierDiagnostics, error) {
-	db, errDB := r.database()
+	db, errDB := r.observabilityDatabase()
 	if errDB != nil {
 		return BillingTierDiagnostics{}, errDB
 	}

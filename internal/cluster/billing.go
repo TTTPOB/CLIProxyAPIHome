@@ -548,7 +548,7 @@ func (r *Repository) ApplyBillingBalanceRecord(ctx context.Context, update Billi
 }
 
 func (r *Repository) ListBillingCharges(ctx context.Context, query BillingChargeQuery) (BillingChargeResult, error) {
-	db, errDB := r.database()
+	db, errDB := r.observabilityDatabase()
 	if errDB != nil {
 		return BillingChargeResult{}, errDB
 	}
@@ -606,7 +606,7 @@ func billingDisplayCacheSplitSQL(column string) string {
 }
 
 func (r *Repository) BillingOverview(ctx context.Context, query BillingOverviewQuery) (BillingOverview, error) {
-	db, errDB := r.database()
+	db, errDB := r.observabilityDatabase()
 	if errDB != nil {
 		return BillingOverview{}, errDB
 	}
@@ -672,7 +672,7 @@ func (r *Repository) BillingOverview(ctx context.Context, query BillingOverviewQ
 }
 
 func (r *Repository) ListBillingBalanceRecords(ctx context.Context, query BillingBalanceQuery) (BillingBalanceResult, error) {
-	db, errDB := r.database()
+	db, errDB := r.observabilityDatabase()
 	if errDB != nil {
 		return BillingBalanceResult{}, errDB
 	}

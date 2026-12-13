@@ -25,6 +25,7 @@ type Repository struct {
 	quotaSnapshotObserver    func(context.Context, QuotaSnapshotWrite)
 	quotaPluginSupported     func(context.Context, string) bool
 	db                       *gorm.DB
+	observabilityDB          *gorm.DB
 	pluginSyncConfig         atomic.Pointer[pluginSyncConfigSnapshot]
 	cpaSnapshotMu            sync.Mutex
 	sessionRootCacheMu       sync.RWMutex
