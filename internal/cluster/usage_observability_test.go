@@ -1571,6 +1571,38 @@ func TestUsageObservabilityHealthStatusContract(t *testing.T) {
 	}
 }
 
+func TestUsageObservabilityOverviewLegacyRows(t *testing.T) {
+	repo, closeRepo := newBillingTestRepository(t, t.Context())
+	defer closeRepo()
+	db, errDB := repo.database()
+	if errDB != nil {
+		t.Fatal(errDB)
+	}
+	// The surviving provider or executor determines the legacy token semantics.
+	if errSeed := db.Exec(`INSERT INTO usage (timestamp, created_at, payload, provider, executor_type, model, latency_ms, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_creation_tokens) VALUES
+		(CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, '{}', 'anthropic', NULL, ' model ', 13, 11, 5, 2, 3, 7),
+		(CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, '{}', NULL, 'gemini', 'model', 4, 11, 5, 2, 0, 0)`).Error; errSeed != nil {
+		t.Fatal(errSeed)
+	}
+	overview, errOverview := repo.UsageObservabilityOverview(t.Context(), UsageObservabilityOverviewQuery{})
+	if errOverview != nil {
+		t.Fatal(errOverview)
+	}
+	if got := overview.Totals.TokenBreakdown.TotalTokens; got != 28+18 {
+		t.Errorf("legacy accounting tokens = %d, want 46", got)
+	}
+	if len(overview.Top.Models) != 2 {
+		t.Fatalf("got %d model groups, want 2", len(overview.Top.Models))
+	}
+	// The public IDs are trimmed, but each raw SQL group has its own latency.
+	for i, m := range overview.Top.Models {
+		want := []float64{13, 4}[i]
+		if m.P95LatencyMS == nil || *m.P95LatencyMS != want {
+			t.Errorf("model %q: missing or incorrect P95, want %v", m.ID, want)
+		}
+	}
+}
+
 func TestUsageObservabilityOverviewFallBack(t *testing.T) {
 	repo, closeRepo := newBillingTestRepository(t, t.Context())
 	defer closeRepo()

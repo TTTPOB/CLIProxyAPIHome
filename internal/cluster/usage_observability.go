@@ -2103,7 +2103,8 @@ func usageObservabilityAggregateRowIDs(rows []usageObservabilityAggregateRow) []
 	seen := make(map[string]struct{}, len(rows))
 	out := make([]string, 0, len(rows))
 	for index := range rows {
-		id := strings.TrimSpace(rows[index].AggregateID)
+		// Match the raw GROUP BY key; only the public result trims whitespace.
+		id := rows[index].AggregateID
 		if id == "" {
 			continue
 		}
@@ -2243,8 +2244,8 @@ func usageObservabilitySQLAccountingTotalTokens(table string) string {
 }
 
 func usageObservabilitySQLLegacyTotalTokens(table string) string {
-	provider := fmt.Sprintf(`LOWER(TRIM(%s."provider"))`, table)
-	executorType := fmt.Sprintf(`LOWER(TRIM(%s."executor_type"))`, table)
+	provider := fmt.Sprintf(`LOWER(TRIM(COALESCE(%s."provider", '')))`, table)
+	executorType := fmt.Sprintf(`LOWER(TRIM(COALESCE(%s."executor_type", '')))`, table)
 	providerAndExecutor := `(` + provider + ` || ' ' || ` + executorType + `)`
 	openAICompatible := `(` + executorType + ` = 'openaicompatexecutor' OR ` + provider + ` = 'openai-compatibility' OR ` + provider + ` LIKE 'openai-compatible-%')`
 	independent := `(` + providerAndExecutor + ` LIKE '%claude%' OR ` + providerAndExecutor + ` LIKE '%anthropic%')`
