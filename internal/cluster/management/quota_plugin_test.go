@@ -165,4 +165,25 @@ func TestPluginQuotaSnapshots(t *testing.T) {
 	check("one", .7)
 	check("two", .4)
 	check("three", 0)
+	// Reopening without the plugin must not turn history into a refresh action.
+	for _, id := range []string{"one", "two", "three"} {
+		if item := get(id); item.CollectionStatus != "unsupported" {
+			t.Fatalf("%s after unload: %s", id, item.CollectionStatus)
+		}
+	}
+	list, errList := repo.ListQuotaCredentials(t.Context(), cluster.QuotaListQuery{Now: now, CollectionStatuses: map[string]struct{}{"unsupported": {}}})
+	if errList != nil || list.Total != 3 {
+		t.Fatalf("unsupported rows: %d %v", list.Total, errList)
+	}
+	gate := cluster.NewQuotaGate(repo)
+	if cleared, errClear := gate.Clear(t.Context(), "three", now); errClear != nil || !cleared {
+		t.Fatalf("manual clear: %v %v", cleared, errClear)
+	}
+	if item := get("three"); item.QuotaBlocked || item.CollectionStatus != "unsupported" || len(item.Windows) != 2 {
+		t.Fatalf("after clear: %+v", item)
+	}
+	repo.SetQuotaPluginSupport(rt.PluginHost().HasQuotaProviderContext)
+	if get("one").CollectionStatus != "failed" || get("two").CollectionStatus != "success" {
+		t.Fatal("plugin availability must not overwrite stored collection results")
+	}
 }

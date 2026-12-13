@@ -1183,6 +1183,20 @@ func (r *Repository) quotaCredentialFromAuth(ctx context.Context, record AuthRec
 			item.Source = quotaOptionalString(quotaWindowAggregateDTOSource(displayWindows))
 		}
 	}
+	// Loss of capability only affects collection actions. Keep the last
+	// observation and dispatch block intact, including after a restart.
+	if !quotaCredentialCollectorPlanned(provider, credentialType) {
+		pluginHistory := snapshot.ErrorCode == "PLUGIN_QUOTA_FAILED"
+		for _, window := range windows {
+			if strings.HasPrefix(window.ID, "plugin:") {
+				pluginHistory = true
+				break
+			}
+		}
+		if pluginHistory && !r.hasQuotaPlugin(ctx, auth.Provider) {
+			item.CollectionStatus = "unsupported"
+		}
+	}
 	item.Windows = displayWindows
 	item.WindowCount = len(displayWindows)
 	item.EarliestResetAt = quotaEarliestReset(displayWindows)
@@ -1894,7 +1908,14 @@ func quotaCredentialIdentityChanged(existing AuthRecord, next AuthRecord) bool {
 	if errNext != nil {
 		return true
 	}
-	return quotaCredentialType(existingAuth) != quotaCredentialType(nextAuth)
+	kind := quotaCredentialType(existingAuth)
+	if kind != quotaCredentialType(nextAuth) {
+		return true
+	}
+	// Provider reconciliation can keep the UUID while moving to a different
+	// account. Routing settings and OAuth token refreshes are not identity changes.
+	return kind == "provider_api_key" && (existingAuth.Attributes["api_key"] != nextAuth.Attributes["api_key"] ||
+		existingAuth.Attributes["base_url"] != nextAuth.Attributes["base_url"])
 }
 
 func quotaCredentialType(auth *coreauth.Auth) string {
