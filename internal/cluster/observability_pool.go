@@ -15,6 +15,15 @@ import (
 
 const sqliteObservabilityConnections = 5
 
+func sqliteFileURI(absolutePath string) url.URL {
+	path := filepath.ToSlash(absolutePath)
+	// Keep Windows drive letters in the path, not the URI authority.
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	return url.URL{Scheme: "file", Path: path}
+}
+
 // OpenObservabilityPool installs a read-only pool for file-backed SQLite.
 // Call once after migration, before sharing the repository. The caller owns
 // the returned pool and must close it before closing the primary database.
@@ -42,10 +51,11 @@ func (r *Repository) OpenObservabilityPool(ctx context.Context) (*sql.DB, error)
 		return nil, nil
 	}
 	// The driver applies these pragmas to every new physical connection.
-	dsn := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: url.Values{
+	dsn := sqliteFileURI(path)
+	dsn.RawQuery = url.Values{
 		"mode":    {"ro"},
 		"_pragma": {"busy_timeout(30000)", "synchronous(NORMAL)", "query_only(1)"},
-	}.Encode()}
+	}.Encode()
 	pool, errOpen := sql.Open(sqlite.DriverName, dsn.String())
 	if errOpen != nil {
 		return nil, errOpen

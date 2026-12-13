@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"io"
-	"net/url"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -24,6 +23,13 @@ func closeObservabilityTestResource(t *testing.T, resource io.Closer) {
 	})
 }
 
+func TestSQLiteObservabilityPoolDriveURI(t *testing.T) {
+	uri := sqliteFileURI("C:/Home Data/home.db")
+	if got := uri.String(); got != "file:///C:/Home%20Data/home.db" {
+		t.Fatalf("unexpected Windows file URI: %s", got)
+	}
+}
+
 func TestSQLiteObservabilityPool(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -31,7 +37,8 @@ func TestSQLiteObservabilityPool(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		name = "home ?#100%.db"
 	}
-	uri := url.URL{Scheme: "file", Path: filepath.ToSlash(filepath.Join(t.TempDir(), name)), RawQuery: "mode=rwc"}
+	uri := sqliteFileURI(filepath.Join(t.TempDir(), name))
+	uri.RawQuery = "mode=rwc"
 	db, errOpen := OpenSQLite(ctx, uri.String())
 	if errOpen != nil {
 		t.Fatal(errOpen)
