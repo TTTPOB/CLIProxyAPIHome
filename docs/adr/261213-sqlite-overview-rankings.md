@@ -1,6 +1,6 @@
 # Share model rankings in the SQLite usage overview
 
-Status: Accepted
+Status: Superseded by [SQLite streaming overview](261213-sqlite-streaming-overview.md)
 
 Date: 2026-12-13
 

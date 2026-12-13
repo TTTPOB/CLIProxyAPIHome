@@ -1,6 +1,6 @@
 # Dispatch usage overviews by function type
 
-Status: Accepted
+Status: Accepted; SQLite implementation updated by [SQLite streaming overview](261213-sqlite-streaming-overview.md)
 
 Date: 2026-12-13
 

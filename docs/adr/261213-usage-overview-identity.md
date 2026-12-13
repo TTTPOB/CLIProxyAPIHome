@@ -1,6 +1,6 @@
 # Preserve request identity in usage statistics
 
-Status: Accepted
+Status: Accepted; test-only streaming restriction superseded by [SQLite streaming overview](261213-sqlite-streaming-overview.md)
 
 Date: 2026-12-13
 
