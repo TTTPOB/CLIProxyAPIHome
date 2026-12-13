@@ -2,7 +2,6 @@ package synthesizer
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,9 +9,10 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/MoeForge/moego/json"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
-	"github.com/router-for-me/CLIProxyAPIHome/internal/auth/codex"
-	"github.com/router-for-me/CLIProxyAPIHome/internal/auth/kimi"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
@@ -82,8 +82,11 @@ func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte) ([
 	if errUnmarshal := json.Unmarshal(data, &metadata); errUnmarshal != nil {
 		return nil, nil
 	}
-	t, _ := metadata["type"].(string)
-	provider := strings.ToLower(strings.TrimSpace(t))
+	sdk.NormalizeCredentialMetadata(metadata)
+	if errWeight := sdk.ValidateAuthWeight(&sdk.Auth{Metadata: metadata}); errWeight != nil {
+		return nil, fmt.Errorf("invalid weight in %s: %w", filepath.Base(fullPath), errWeight)
+	}
+	provider, pluginRequired := sdkauth.OAuthFileProvider(metadata)
 	if ctx.PluginAuthParser != nil {
 		auths, handled, errParse := parsePluginFileAuths(ctx.PluginAuthParser, pluginapi.AuthParseRequest{
 			Provider: provider,
@@ -109,17 +112,19 @@ func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte) ([
 				auth.Attributes["path"] = fullPath
 				auth.Attributes["source"] = fullPath
 				ApplyAuthExcludedModelsMeta(auth, perAccountExcluded, "oauth")
-				coreauth.ApplyCustomHeadersFromMetadata(auth)
+				if errMetadata := auth.ApplyOAuthFileMetadata(metadata, true); errMetadata != nil {
+					return nil, fmt.Errorf("invalid plugin auth metadata in %s: %w", filepath.Base(fullPath), errMetadata)
+				}
 				applyClusterUUID(ctx, auth)
 			}
 			return auths, errExcluded
 		}
 	}
-	if provider == "" {
+	if provider == "" || pluginRequired {
 		return nil, nil
 	}
-	if provider == "kimi" || provider == "kimi-ai" {
-		if kimi.ResolveKimiDomain(provider, nil, metadata) == kimi.KimiAIDomain {
+	if provider == "kimi" || provider == "kimi-ai" || provider == "kimi.ai" || provider == "kimi.com" {
+		if sdkauth.KimiCredentialDomain(provider, nil, metadata) == sdkauth.KimiAIDomain {
 			provider = "kimi-ai"
 		} else {
 			provider = "kimi"
@@ -147,26 +152,6 @@ func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte) ([
 		id = strings.ToLower(id)
 	}
 
-	proxyURL := ""
-	if p, ok := metadata["proxy_url"].(string); ok {
-		proxyURL = p
-	}
-
-	prefix := ""
-	if rawPrefix, ok := metadata["prefix"].(string); ok {
-		trimmed := strings.TrimSpace(rawPrefix)
-		trimmed = strings.Trim(trimmed, "/")
-		if trimmed != "" && !strings.Contains(trimmed, "/") {
-			prefix = trimmed
-		}
-	}
-
-	disabled, _ := metadata["disabled"].(bool)
-	status := coreauth.StatusActive
-	if disabled {
-		status = coreauth.StatusDisabled
-	}
-
 	// Read per-account excluded models from the OAuth JSON file.
 	perAccountExcluded, errExcluded := ExtractExcludedModelsFromMetadata(metadata)
 	if errExcluded != nil {
@@ -177,37 +162,17 @@ func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte) ([
 		ID:       id,
 		Provider: provider,
 		Label:    label,
-		Prefix:   prefix,
-		Status:   status,
-		Disabled: disabled,
+		Status:   coreauth.StatusActive,
 		Attributes: map[string]string{
 			"source": fullPath,
 			"path":   fullPath,
 		},
-		ProxyURL:  proxyURL,
 		Metadata:  metadata,
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
-	// Read priority from auth file.
-	if rawPriority, ok := metadata["priority"]; ok {
-		switch v := rawPriority.(type) {
-		case float64:
-			a.Attributes["priority"] = strconv.Itoa(int(v))
-		case string:
-			priority := strings.TrimSpace(v)
-			if _, errAtoi := strconv.Atoi(priority); errAtoi == nil {
-				a.Attributes["priority"] = priority
-			}
-		}
-	}
-	// Read note from auth file.
-	if rawNote, ok := metadata["note"]; ok {
-		if note, isStr := rawNote.(string); isStr {
-			if trimmed := strings.TrimSpace(note); trimmed != "" {
-				a.Attributes["note"] = trimmed
-			}
-		}
+	if errMetadata := a.ApplyOAuthFileMetadata(metadata, false); errMetadata != nil {
+		return nil, fmt.Errorf("invalid auth metadata in %s: %w", filepath.Base(fullPath), errMetadata)
 	}
 	// Read using_api from auth file.
 	if rawUsingAPI, ok := metadata["using_api"]; ok {
@@ -220,18 +185,7 @@ func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte) ([
 			}
 		}
 	}
-	coreauth.ApplyCustomHeadersFromMetadata(a)
 	ApplyAuthExcludedModelsMeta(a, perAccountExcluded, "oauth")
-	// For codex auth files, extract plan_type from the JWT id_token.
-	if provider == "codex" {
-		if idTokenRaw, ok := metadata["id_token"].(string); ok && strings.TrimSpace(idTokenRaw) != "" {
-			if claims, errParse := codex.ParseJWTToken(idTokenRaw); errParse == nil && claims != nil {
-				if pt := strings.TrimSpace(claims.CodexAuthInfo.ChatgptPlanType); pt != "" {
-					a.Attributes["plan_type"] = pt
-				}
-			}
-		}
-	}
 	applyClusterUUID(ctx, a)
 	return []*coreauth.Auth{a}, errExcluded
 }
@@ -271,45 +225,5 @@ func compactPluginAuths(auths []*coreauth.Auth) []*coreauth.Auth {
 // For non-string elements the valid string entries are still returned with the error, so
 // lenient readers can keep the usable rules while strict writers reject the value.
 func ExtractExcludedModelsFromMetadata(metadata map[string]any) ([]string, error) {
-	if metadata == nil {
-		return nil, nil
-	}
-	key := "excluded_models"
-	raw, ok := metadata[key]
-	if !ok {
-		key = "excluded-models"
-		raw, ok = metadata[key]
-	}
-	if !ok || raw == nil {
-		return nil, nil
-	}
-	var stringSlice []string
-	var errInvalid error
-	switch v := raw.(type) {
-	case string:
-		stringSlice = strings.Split(v, ",")
-	case []string:
-		stringSlice = v
-	case []interface{}:
-		stringSlice = make([]string, 0, len(v))
-		for index, item := range v {
-			s, okString := item.(string)
-			if !okString {
-				if errInvalid == nil {
-					errInvalid = fmt.Errorf("metadata %s[%d] must be a string, got %T", key, index, item)
-				}
-				continue
-			}
-			stringSlice = append(stringSlice, s)
-		}
-	default:
-		return nil, fmt.Errorf("metadata %s must be a string array, got %T", key, raw)
-	}
-	result := make([]string, 0, len(stringSlice))
-	for _, s := range stringSlice {
-		if trimmed := strings.TrimSpace(s); trimmed != "" {
-			result = append(result, trimmed)
-		}
-	}
-	return result, errInvalid
+	return sdkauth.ExtractExcludedModelsFromMetadata(metadata)
 }

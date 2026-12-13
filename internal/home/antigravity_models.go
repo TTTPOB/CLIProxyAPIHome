@@ -2632,22 +2632,6 @@ func synthesizeAntigravityDeprecatedModelInfos(models, staticModels []*ModelInfo
 	return models
 }
 
-func antigravityAuthKind(auth *coreauth.Auth) string {
-	if auth == nil {
-		return ""
-	}
-	authKind := ""
-	if auth.Attributes != nil {
-		authKind = strings.ToLower(strings.TrimSpace(auth.Attributes["auth_kind"]))
-	}
-	if authKind == "" {
-		if kind, _ := auth.AccountInfo(); strings.EqualFold(kind, "api_key") {
-			authKind = "apikey"
-		}
-	}
-	return authKind
-}
-
 func (r *Runtime) antigravityModelsForHints(auth *coreauth.Auth, hints antigravityModelCapabilityHints) []*ModelInfo {
 	r.cfgMu.RLock()
 	cfg := r.cfg
@@ -2660,7 +2644,7 @@ func (r *Runtime) antigravityModelsAndCandidatesForHintsWithConfig(auth *coreaut
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
-	authKind := antigravityAuthKind(auth)
+	authKind := auth.AuthKind()
 	excluded := r.oauthExcludedModels(cfg, "antigravity", authKind)
 	if auth != nil && auth.Attributes != nil {
 		if val, ok := auth.Attributes["excluded_models"]; ok && strings.TrimSpace(val) != "" {
@@ -2686,10 +2670,10 @@ func (r *Runtime) antigravityModelsAndCandidatesForHintsWithConfig(auth *coreaut
 	}
 	baseModels = applyAntigravityFetchedModelCapabilities(baseModels, hints)
 	baseModels = appendDistinctModels(baseModels, r.pluginModelsForProvider("antigravity"))
-	models, _ := applyOAuthModelConfig(cfg, "antigravity", authKind, baseModels, excluded)
+	models, _ := applyOAuthModelConfig(cfg, "antigravity", authKind, baseModels, excluded, auth)
 	candidateModels = applyAntigravityFetchedModelCapabilities(candidateModels, hints)
 	candidateModels = appendDistinctModels(candidateModels, r.pluginModelsForProvider("antigravity"))
-	_, candidates := applyOAuthModelConfig(cfg, "antigravity", authKind, candidateModels, nil)
+	_, candidates := applyOAuthModelConfig(cfg, "antigravity", authKind, candidateModels, nil, auth)
 	var prefix string
 	if auth != nil {
 		prefix = auth.Prefix
@@ -2712,7 +2696,8 @@ func antigravityAuthModelSettingsEqual(a, b *coreauth.Auth) bool {
 		strings.TrimSpace(a.Prefix) == strings.TrimSpace(b.Prefix) &&
 		a.Disabled == b.Disabled &&
 		(a.Status == coreauth.StatusDisabled) == (b.Status == coreauth.StatusDisabled) &&
-		antigravityAuthKind(a) == antigravityAuthKind(b) &&
+		// Legacy tokenless projections use the same model settings as OAuth.
+		(a.AuthKind() == coreauth.AuthKindAPIKey) == (b.AuthKind() == coreauth.AuthKindAPIKey) &&
 		extractAntigravityAuthMode(a) == extractAntigravityAuthMode(b) &&
 		hasExplicitAntigravityAICodeScopeDenial(a) == hasExplicitAntigravityAICodeScopeDenial(b) &&
 		maps.Equal(a.Attributes, b.Attributes)
