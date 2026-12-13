@@ -1416,7 +1416,25 @@ func usageObservabilityTrendBucketUnixSQL(db *gorm.DB, interval string, location
 		}
 		if interval == "minute" || interval == "hour" {
 			// Keep the original instant's offset when the same local hour occurs twice.
-			return fmt.Sprintf(`CAST(EXTRACT(EPOCH FROM ("usage"."timestamp" - (timezone(?, "usage"."timestamp") - date_trunc('%s', timezone(?, "usage"."timestamp"))))) AS BIGINT)`, datePart), []any{timezoneName, timezoneName}
+			expr := fmt.Sprintf(`CAST(EXTRACT(EPOCH FROM ("usage"."timestamp" - (timezone(?, "usage"."timestamp") - date_trunc('%s', timezone(?, "usage"."timestamp"))))) AS BIGINT)`, datePart)
+			if interval == "hour" && location != nil && location != time.UTC {
+				// Only a non-hour-aligned clock change needs a shorter first bucket.
+				start, end := usageObservabilityTrendCaseRange(query, bounds)
+				for at := start.In(location); !at.After(end); {
+					zoneStart, next := at.ZoneBounds()
+					if !zoneStart.IsZero() && zoneStart.Minute() != 0 {
+						_, last := usageObservabilityBucketRange(zoneStart, interval, location)
+						if !last.Before(start) {
+							expr = fmt.Sprintf(`CASE WHEN "usage"."timestamp" >= to_timestamp(%d) AND "usage"."timestamp" < to_timestamp(%d) THEN %d ELSE %s END`, zoneStart.Unix(), last.Unix()+1, zoneStart.Unix(), expr)
+						}
+					}
+					if next.IsZero() || !next.After(at) {
+						break
+					}
+					at = next
+				}
+			}
+			return expr, []any{timezoneName, timezoneName}
 		}
 		return fmt.Sprintf(`CAST(EXTRACT(EPOCH FROM (date_trunc('%s', timezone(?, "usage"."timestamp")) AT TIME ZONE ?)) AS BIGINT)`, datePart), []any{timezoneName, timezoneName}
 	}
@@ -1440,7 +1458,8 @@ func usageObservabilitySQLiteTrendBucketCaseSQL(interval string, location *time.
 	if caseEnd.Before(rangeEnd) {
 		caseEnd = rangeEnd
 	}
-	if !usageObservabilityTimezoneOffsetChanges(location, caseStart, caseEnd) {
+	partialHour := interval == "hour" && caseStart.In(location).Minute() != 0
+	if !partialHour && !usageObservabilityTimezoneOffsetChanges(location, caseStart, caseEnd) {
 		return "", false
 	}
 
@@ -2398,9 +2417,11 @@ const usageObservabilityAuthJoins = `LEFT JOIN "auth" AS "auth_uuid"
 	ON "auth_uuid"."deleted_at" IS NULL AND "auth_uuid"."uuid" = NULLIF("usage"."auth_index", '')
 	LEFT JOIN "auth" AS "auth_by_index" ON "auth_uuid"."uuid" IS NULL
 		AND "auth_by_index"."index" = "usage"."auth_index"
+		AND "auth_by_index"."deleted_at" IS NULL
 		AND "auth_by_index"."uuid" IN (SELECT MIN("uuid") FROM "auth" WHERE "deleted_at" IS NULL AND "index" <> '' GROUP BY "index")
 	LEFT JOIN "auth" AS "auth_by_id" ON "auth_uuid"."uuid" IS NULL AND "auth_by_index"."uuid" IS NULL
 		AND "auth_by_id"."id" = "usage"."auth_index"
+		AND "auth_by_id"."deleted_at" IS NULL
 		AND "auth_by_id"."uuid" IN (SELECT MIN("uuid") FROM "auth" WHERE "deleted_at" IS NULL AND "id" <> '' GROUP BY "id")`
 
 func usageObservabilitySQLAuthUUID() string {
@@ -4029,6 +4050,14 @@ func usageObservabilityBucketRange(timestamp time.Time, interval string, locatio
 	case "hour":
 		start = local.Add(-time.Duration(local.Minute())*time.Minute - time.Duration(local.Second())*time.Second - time.Duration(local.Nanosecond()))
 		end = start.Add(time.Hour - time.Nanosecond)
+		// A partial-hour transition can split a local hour into unequal pieces.
+		zoneStart, zoneEnd := local.ZoneBounds()
+		if !zoneStart.IsZero() && zoneStart.After(start) {
+			start = zoneStart
+		}
+		if !zoneEnd.IsZero() && !zoneEnd.After(end) {
+			end = zoneEnd.Add(-time.Nanosecond)
+		}
 	case "week":
 		daysSinceMonday := (int(local.Weekday()) + 6) % 7
 		start = time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, location).AddDate(0, 0, -daysSinceMonday)

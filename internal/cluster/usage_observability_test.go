@@ -1644,6 +1644,52 @@ func TestUsageObservabilityOverviewFallBack(t *testing.T) {
 	assertUsageOverviewFallBack(t, repo)
 }
 
+func TestUsageObservabilityOverviewHalfHourFallBack(t *testing.T) {
+	repo, closeRepo := newBillingTestRepository(t, t.Context())
+	defer closeRepo()
+	assertUsageOverviewHalfHourFallBack(t, repo)
+}
+
+func TestUsageObservabilityOverviewPostgresHalfHourFallBack(t *testing.T) {
+	assertUsageOverviewHalfHourFallBack(t, newPostgresQuiescenceRepository(t))
+}
+
+func assertUsageOverviewHalfHourFallBack(t *testing.T, repo *Repository) {
+	t.Helper()
+	db, errDB := repo.database()
+	if errDB != nil {
+		t.Fatal(errDB)
+	}
+	// Lord Howe repeats 01:30–01:59, not the whole local hour.
+	from := time.Date(2026, time.April, 4, 14, 0, 0, 0, time.UTC)
+	for _, minute := range []int{10, 70, 100} {
+		at := from.Add(time.Duration(minute) * time.Minute)
+		row := UsageRecord{Timestamp: at, CreatedAt: at, LatencyMS: int64(minute), PayloadJSON: JSONB(`{}`)}
+		if errCreate := db.Create(&row).Error; errCreate != nil {
+			t.Fatal(errCreate)
+		}
+	}
+	for _, window := range [][2]int{{0, 150}, {60, 90}} {
+		start, end := from.Add(time.Duration(window[0])*time.Minute), from.Add(time.Duration(window[1])*time.Minute)
+		overview, errOverview := repo.UsageObservabilityOverview(t.Context(), UsageObservabilityOverviewQuery{
+			From: &start, To: &end, Interval: "hour", Timezone: "Australia/Lord_Howe",
+		})
+		if errOverview != nil {
+			t.Fatal(errOverview)
+		}
+		cursor := start
+		for _, bucket := range overview.Trend {
+			if !bucket.BucketStart.Equal(cursor) || bucket.RequestCount != 1 || bucket.P95LatencyMS == nil || *bucket.P95LatencyMS != cursor.Sub(from).Minutes()+10 {
+				t.Fatalf("expected one request at %v, got %+v", cursor, bucket)
+			}
+			cursor = bucket.BucketEnd.Add(time.Nanosecond)
+		}
+		if !cursor.Equal(end) || int64(len(overview.Trend)) != overview.Totals.RequestCount {
+			t.Fatalf("trend ended at %v, want %v and one bucket per request", cursor, end)
+		}
+	}
+}
+
 func TestUsageObservabilityOverviewPostgresFallBack(t *testing.T) {
 	assertUsageOverviewFallBack(t, newPostgresQuiescenceRepository(t))
 }
