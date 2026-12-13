@@ -5,12 +5,134 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"testing"
 	"time"
 
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
 )
+
+func TestQuotaGateV21MigrationAndImport(t *testing.T) {
+	ctx := t.Context()
+	repo := newQuotaTestRepository(t)
+	db, errDB := repo.database()
+	if errDB != nil {
+		t.Fatal(errDB)
+	}
+	// Recreate the empty quota table in this temporary database without v22 columns.
+	if errDrop := db.Migrator().DropTable(&QuotaSnapshotRecord{}); errDrop != nil {
+		t.Fatal(errDrop)
+	}
+	if errSchema := db.AutoMigrate(&databaseSnapshotV21QuotaSnapshotRecord{}); errSchema != nil {
+		t.Fatal(errSchema)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	observed, expires, reset := now.Add(-time.Minute), now.Add(30*time.Minute), now.Add(5*time.Hour)
+	for _, id := range []string{"base", "stale", "expired-reset", "model", "legacy", "other", "stale-window", "summary-only"} {
+		provider := "codex"
+		if id == "other" {
+			provider = "claude"
+		}
+		seedQuotaSnapshotAuth(t, repo, id, provider, id, map[string]any{"type": provider})
+		row := databaseSnapshotV21QuotaSnapshotRecord{CredentialID: id, QuotaStatus: "exhausted", CollectionStatus: "success", Source: "active_probe", ObservedAt: &observed, ExpiresAt: &expires, NextProbeAt: &expires, CollectorVersion: codexQuotaSnapshotVersion, ParserVersion: codexQuotaSnapshotVersion}
+		window := QuotaWindowRecord{CredentialID: id, WindowID: "codex-5-hour", Scope: "account", Status: "exhausted", ResetAt: &reset, ObservedAt: observed, ExpiresAt: &expires, Mode: "rolling", Source: "active_probe", Unit: "percentage", PeriodUnit: "hour"}
+		switch id {
+		case "base":
+			row.QuotaStatus = "healthy"
+		case "stale":
+			row.ExpiresAt = &observed
+		case "expired-reset":
+			window.ResetAt = &observed
+		case "model":
+			window.Scope = "model"
+		case "legacy":
+			window.WindowID = "codex-primary"
+		case "stale-window":
+			window.ExpiresAt = &observed
+		case "summary-only":
+			window.Status = "healthy"
+		}
+		if errInsert := db.Create(&row).Error; errInsert != nil {
+			t.Fatal(errInsert)
+		}
+		if errWindow := db.Create(&window).Error; errWindow != nil {
+			t.Fatal(errWindow)
+		}
+	}
+	path := filepath.Join(t.TempDir(), "backup-v21.zip")
+	if _, errExport := exportDatabaseSnapshotVersion(ctx, db, path, 21); errExport != nil {
+		t.Fatal(errExport)
+	}
+	check := func(t *testing.T, target *Repository) {
+		t.Helper()
+		gate := NewQuotaGate(target)
+		if errLoad := gate.Load(ctx); errLoad != nil {
+			t.Fatal(errLoad)
+		}
+		ids := map[string]struct{}{}
+		gate.Exclude(ids)
+		if _, ok := ids["base"]; !ok || len(ids) != 1 {
+			t.Fatalf("migrated exclusions = %v, want base only", ids)
+		}
+		snapshot, errGet := target.GetQuotaCredential(ctx, "base", now)
+		if errGet != nil || snapshot.NextProbeAt == nil || !snapshot.NextProbeAt.Equal(reset) {
+			t.Fatalf("reset schedule: %+v %v", snapshot, errGet)
+		}
+		targetDB, errTarget := target.database()
+		if errTarget != nil {
+			t.Fatal(errTarget)
+		}
+		// A later startup must not overwrite an existing gate's retry schedule.
+		retry := now.Add(10 * time.Minute)
+		if errSet := targetDB.Model(&QuotaSnapshotRecord{}).Where("credential_id = ?", "base").Update("next_probe_at", retry).Error; errSet != nil {
+			t.Fatal(errSet)
+		}
+		if errMigrate := AutoMigrate(targetDB); errMigrate != nil {
+			t.Fatal(errMigrate)
+		}
+		unchanged, errRead := target.GetQuotaCredential(ctx, "base", now)
+		if errRead != nil || unchanged.NextProbeAt == nil || !unchanged.NextProbeAt.Equal(retry) {
+			t.Fatalf("startup changed retry: %+v %v", unchanged, errRead)
+		}
+		if _, errClear := gate.Clear(ctx, "base", now); errClear != nil {
+			t.Fatal(errClear)
+		}
+		if errMigrate := AutoMigrate(targetDB); errMigrate != nil {
+			t.Fatal(errMigrate)
+		}
+		if errLoad := gate.Load(ctx); errLoad != nil {
+			t.Fatal(errLoad)
+		}
+		clear(ids)
+		gate.Exclude(ids)
+		if len(ids) != 0 {
+			t.Fatal("migration undid manual clear")
+		}
+	}
+	t.Run("upgrade", func(t *testing.T) {
+		if errMigrate := AutoMigrate(db); errMigrate != nil {
+			t.Fatal(errMigrate)
+		}
+		check(t, repo)
+	})
+	t.Run("import", func(t *testing.T) {
+		snapshot, errOpen := OpenDatabaseSnapshot(ctx, path)
+		if errOpen != nil {
+			t.Fatal(errOpen)
+		}
+		defer func() {
+			if errClose := snapshot.Close(); errClose != nil {
+				t.Error(errClose)
+			}
+		}()
+		target := openDatabaseSnapshotSQLiteTestDB(t, filepath.Join(t.TempDir(), "target.db"))
+		if _, errImport := ImportDatabaseSnapshot(ctx, target, snapshot, nil); errImport != nil {
+			t.Fatal(errImport)
+		}
+		check(t, NewRepository(target))
+	})
+}
 
 func TestQuotaGateDispatch(t *testing.T) {
 	ctx := context.Background()

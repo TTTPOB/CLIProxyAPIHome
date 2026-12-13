@@ -13,6 +13,40 @@ import (
 	"gorm.io/gorm/clause"
 )
 
+// migrateCodexQuotaBlocks also runs after portable imports. Old snapshots have
+// no dispatch decision; only fresh base windows with a future reset are proof.
+func migrateCodexQuotaBlocks(db *gorm.DB) error {
+	now := time.Now().UTC()
+	var rows []QuotaWindowRecord
+	errRead := db.Model(&QuotaWindowRecord{}).Select("quota_window.*").
+		Joins("JOIN quota_snapshot s ON s.credential_id = quota_window.credential_id").
+		Joins("JOIN auth a ON a.uuid = s.credential_id").
+		Where("a.provider = ? AND a.deleted_at IS NULL", "codex").
+		Where("s.quota_blocked = ? AND s.quota_cleared_at IS NULL AND s.expires_at > ?", false, now).
+		Where("quota_window.scope = ? AND COALESCE(quota_window.scope_id, '') = '' AND quota_window.status = ? AND quota_window.is_unlimited = ?", "account", "exhausted", false).
+		Where("quota_window.reset_at > ? AND (quota_window.expires_at IS NULL OR quota_window.expires_at > ?)", now, now).
+		Find(&rows).Error
+	if errRead != nil {
+		return errRead
+	}
+	windows := make(map[string][]QuotaWindow)
+	for _, row := range rows {
+		if row.WindowID != "codex-5-hour" && row.WindowID != "codex-1-week" && (row.WindowSeconds == nil || *row.WindowSeconds <= 0 || row.WindowID != codexQuotaWindowID("", *row.WindowSeconds)) {
+			continue
+		}
+		windows[row.CredentialID] = append(windows[row.CredentialID], QuotaWindow{ID: row.WindowID, Scope: row.Scope, Status: row.Status, ResetAt: row.ResetAt, ObservedAt: row.ObservedAt})
+	}
+	for id, group := range windows {
+		var record QuotaSnapshotRecord
+		ApplyQuotaBlock(&record, QuotaSnapshotRecord{}, QuotaSnapshotWrite{CollectionStatus: "success", ObservedAt: &now, Windows: group})
+		if errUpdate := db.Model(&QuotaSnapshotRecord{}).Where("credential_id = ? AND quota_blocked = ? AND quota_cleared_at IS NULL", id, false).
+			Updates(map[string]any{"quota_blocked": record.QuotaBlocked, "quota_blocked_by": record.QuotaBlockedBy, "next_probe_at": record.NextProbeAt}).Error; errUpdate != nil {
+			return errUpdate
+		}
+	}
+	return nil
+}
+
 // ApplyQuotaBlock runs inside the snapshot transaction. Only an observation of
 // the blocking window can release it; a missing bucket is not a refill.
 func ApplyQuotaBlock(record *QuotaSnapshotRecord, existing QuotaSnapshotRecord, input QuotaSnapshotWrite) {

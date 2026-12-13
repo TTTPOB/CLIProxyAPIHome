@@ -307,6 +307,7 @@ func runCustomMigrations(db *gorm.DB) error {
 		{name: "migrate_user_unique_username", run: migrateUserUniqueUsername},
 		{name: "migrate_user_unique_email", run: migrateUserUniqueEmail},
 		{name: "migrate_auth_next_retry_after", run: migrateAuthNextRetryAfter},
+		{name: "migrate_codex_quota_blocks", run: migrateCodexQuotaBlocks},
 		{name: "migrate_usage_observability_indexes", run: migrateUsageObservabilityIndexes},
 		{name: "migrate_usage_dedupe_keys", run: migrateUsageDedupeKeys},
 		{name: "migrate_usage_provider_api_key_sources", run: migrateUsageProviderAPIKeySources},
