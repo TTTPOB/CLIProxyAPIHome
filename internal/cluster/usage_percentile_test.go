@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"database/sql"
 	"log"
+	"math"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +13,24 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
+
+func usageObservabilityPercentile(values []int64, percentile float64) float64 {
+	if len(values) == 0 {
+		return 0
+	}
+	sortedValues := append([]int64(nil), values...)
+	sort.Slice(sortedValues, func(i int, j int) bool {
+		return sortedValues[i] < sortedValues[j]
+	})
+	index := int(math.Ceil(percentile*float64(len(sortedValues)))) - 1
+	if index < 0 {
+		index = 0
+	}
+	if index >= len(sortedValues) {
+		index = len(sortedValues) - 1
+	}
+	return float64(sortedValues[index])
+}
 
 func TestUsageObservabilityAggregateP95Backends(t *testing.T) {
 	for _, backend := range []string{"sqlite", "postgres"} {

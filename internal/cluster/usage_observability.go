@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"regexp"
 	"sort"
 	"strconv"
@@ -537,16 +536,6 @@ type UsageObservabilityHealthDetail struct {
 	NextRetryAt      *time.Time
 }
 
-type usageObservabilityAggregateAccumulator struct {
-	Item                 UsageObservabilityAggregateItem
-	LatencyValues        []int64
-	LatencyTotal         int64
-	AmountTotal          float64
-	AmountValid          bool
-	CacheRateTokens      int64
-	CacheRateTotalTokens int64
-}
-
 type usageObservabilityOverviewBounds struct {
 	MinTimestamp sql.NullString `gorm:"column:min_timestamp"`
 	MaxTimestamp sql.NullString `gorm:"column:max_timestamp"`
@@ -586,11 +575,6 @@ type usageObservabilityTotalsRow struct {
 	MaxTimestamp               sql.NullString  `gorm:"column:max_timestamp"`
 }
 
-type usageObservabilityLatencyPercentileRow struct {
-	P50LatencyMS sql.NullFloat64 `gorm:"column:p50_latency_ms"`
-	P95LatencyMS sql.NullFloat64 `gorm:"column:p95_latency_ms"`
-}
-
 type usageObservabilityTrendBucketRow struct {
 	P95LatencyMS               sql.NullFloat64 `gorm:"column:p95_latency_ms"`
 	BucketUnix                 int64           `gorm:"column:bucket_unix"`
@@ -616,11 +600,6 @@ type usageObservabilityTrendBucketRow struct {
 	UnclassifiedTokens         sql.NullInt64   `gorm:"column:unclassified_tokens"`
 	TotalAmount                sql.NullFloat64 `gorm:"column:total_amount"`
 	AvgLatencyMS               sql.NullFloat64 `gorm:"column:avg_latency_ms"`
-}
-
-type usageObservabilityTrendPercentileRow struct {
-	BucketUnix   int64           `gorm:"column:bucket_unix"`
-	P95LatencyMS sql.NullFloat64 `gorm:"column:p95_latency_ms"`
 }
 
 type usageObservabilityRealtimeVelocityRow struct {
@@ -840,25 +819,6 @@ func (r *Repository) UsageObservabilityOverview(ctx context.Context, query Usage
 	return overview(db.WithContext(contextOrBackground(ctx)), query)
 }
 
-func usageOverviewSQLite(db *gorm.DB, query UsageObservabilityOverviewQuery) (UsageObservabilityOverview, error) {
-	recordQuery := usageObservabilityOverviewRecordQuery(query)
-	overview, errSummary := usageOverviewSummarySQL(db, query, recordQuery)
-	if errSummary != nil {
-		return UsageObservabilityOverview{}, errSummary
-	}
-	models, modelEfficiency, errModelEfficiency := usageObservabilityModelRankingsSQLite(db, recordQuery)
-	if errModelEfficiency != nil {
-		return UsageObservabilityOverview{}, errModelEfficiency
-	}
-	overview.ModelEfficiency = modelEfficiency
-	top, errTop := usageObservabilityTopSQL(db, recordQuery, models)
-	if errTop != nil {
-		return UsageObservabilityOverview{}, errTop
-	}
-	overview.Top = top
-	return overview, nil
-}
-
 func usageOverviewSummarySQL(db *gorm.DB, query UsageObservabilityOverviewQuery, recordQuery UsageObservabilityRecordQuery) (UsageObservabilityOverview, error) {
 	totals, bounds, errTotals := usageObservabilityTotalsSQL(db, recordQuery)
 	if errTotals != nil {
@@ -977,9 +937,7 @@ func usageObservabilityTotalsSQL(db *gorm.DB, query UsageObservabilityRecordQuer
 		Joins(`LEFT JOIN "billing_charge" ON "billing_charge"."usage_id" = "usage"."id"`).
 		Joins(`LEFT JOIN "api_key" ON "api_key"."api_key" = "usage"."api_key"`), query)
 	selectSQL := usageObservabilityTotalsSQLSelect()
-	if usageObservabilityIsPostgres(db) {
-		selectSQL += ", " + usageObservabilityPostgresPercentile(`"usage"."latency_ms"`, 50) + " AS p50_latency_ms, " + usageObservabilityPostgresPercentile(`"usage"."latency_ms"`, 95) + " AS p95_latency_ms"
-	}
+	selectSQL += ", " + usageObservabilityPostgresPercentile(`"usage"."latency_ms"`, 50) + " AS p50_latency_ms, " + usageObservabilityPostgresPercentile(`"usage"."latency_ms"`, 95) + " AS p95_latency_ms"
 	if errScan := scope.Select(selectSQL).Scan(&row).Error; errScan != nil {
 		return UsageObservabilityTotals{}, usageObservabilityOverviewBounds{}, errScan
 	}
@@ -994,20 +952,12 @@ func usageObservabilityTotalsSQL(db *gorm.DB, query UsageObservabilityRecordQuer
 		}
 	}
 	totals := usageObservabilityTotalsFromRow(&row)
-	percentiles := usageObservabilityLatencyPercentileRow{P50LatencyMS: row.P50LatencyMS, P95LatencyMS: row.P95LatencyMS}
-	if !usageObservabilityIsPostgres(db) {
-		var errPercentiles error
-		percentiles, errPercentiles = usageObservabilityLatencyPercentilesSQL(db, query)
-		if errPercentiles != nil {
-			return UsageObservabilityTotals{}, usageObservabilityOverviewBounds{}, errPercentiles
-		}
-	}
-	if percentiles.P50LatencyMS.Valid {
-		p50 := percentiles.P50LatencyMS.Float64
+	if row.P50LatencyMS.Valid {
+		p50 := row.P50LatencyMS.Float64
 		totals.P50LatencyMS = &p50
 	}
-	if percentiles.P95LatencyMS.Valid {
-		p95 := percentiles.P95LatencyMS.Float64
+	if row.P95LatencyMS.Valid {
+		p95 := row.P95LatencyMS.Float64
 		totals.P95LatencyMS = &p95
 	}
 	bounds := usageObservabilityOverviewBounds{MinTimestamp: row.MinTimestamp, MaxTimestamp: row.MaxTimestamp}
@@ -1120,26 +1070,6 @@ func optionalSQLInt64Value(value sql.NullInt64) int64 {
 	return value.Int64
 }
 
-func usageObservabilityLatencyPercentilesSQL(db *gorm.DB, query UsageObservabilityRecordQuery) (usageObservabilityLatencyPercentileRow, error) {
-	base := usageObservabilityNarrowUsageScope(db.Table("usage"), query).
-		Select(`"usage"."latency_ms" AS latency_ms`).
-		Where(`"usage"."latency_ms" >= ?`, 0)
-	ranked := db.Table("(?) AS scoped_latency", base).
-		Select(`
-			scoped_latency.latency_ms AS latency_ms,
-			COUNT(*) OVER () AS latency_count,
-			ROW_NUMBER() OVER (ORDER BY scoped_latency.latency_ms ASC) AS latency_rank`)
-	var row usageObservabilityLatencyPercentileRow
-	if errScan := db.Table("(?) AS ranked_latency", ranked).
-		Select(`
-			MIN(CASE WHEN ranked_latency.latency_rank * 100 >= ranked_latency.latency_count * 50 THEN ranked_latency.latency_ms END) AS p50_latency_ms,
-			MIN(CASE WHEN ranked_latency.latency_rank * 100 >= ranked_latency.latency_count * 95 THEN ranked_latency.latency_ms END) AS p95_latency_ms`).
-		Scan(&row).Error; errScan != nil {
-		return usageObservabilityLatencyPercentileRow{}, errScan
-	}
-	return row, nil
-}
-
 func usageObservabilityLiveSQL(db *gorm.DB, query UsageObservabilityRecordQuery, windowSeconds int) (UsageObservabilityLiveSummary, error) {
 	if windowSeconds <= 0 {
 		windowSeconds = 300
@@ -1152,30 +1082,20 @@ func usageObservabilityLiveSQL(db *gorm.DB, query UsageObservabilityRecordQuery,
 	// Live metrics need neither billing joins nor distinct user/credential counts.
 	var row usageObservabilityTotalsRow
 	selectSQL := `COUNT(*) AS request_count, SUM(CASE WHEN "usage"."failed" THEN 1 ELSE 0 END) AS failed_count, SUM(` + usageObservabilitySQLAccountingTotalTokens(`"usage"`) + `) AS accounting_total_tokens`
-	if usageObservabilityIsPostgres(db) {
-		selectSQL += ", " + usageObservabilityPostgresPercentile(`"usage"."latency_ms"`, 50) + " AS p50_latency_ms, " + usageObservabilityPostgresPercentile(`"usage"."latency_ms"`, 95) + " AS p95_latency_ms"
-	}
+	selectSQL += ", " + usageObservabilityPostgresPercentile(`"usage"."latency_ms"`, 50) + " AS p50_latency_ms, " + usageObservabilityPostgresPercentile(`"usage"."latency_ms"`, 95) + " AS p95_latency_ms"
 	if errScan := usageObservabilityNarrowUsageScope(db.Table("usage"), liveQuery).Select(selectSQL).Scan(&row).Error; errScan != nil {
 		return UsageObservabilityLiveSummary{}, errScan
-	}
-	percentiles := usageObservabilityLatencyPercentileRow{P50LatencyMS: row.P50LatencyMS, P95LatencyMS: row.P95LatencyMS}
-	if !usageObservabilityIsPostgres(db) {
-		var errPercentiles error
-		percentiles, errPercentiles = usageObservabilityLatencyPercentilesSQL(db, liveQuery)
-		if errPercentiles != nil {
-			return UsageObservabilityLiveSummary{}, errPercentiles
-		}
 	}
 	live := UsageObservabilityLiveSummary{WindowSeconds: windowSeconds}
 	if row.RequestCount > 0 {
 		live.ErrorRate = float64(optionalSQLInt64Value(row.FailedCount)) / float64(row.RequestCount)
 		live.SuccessRate = float64(row.RequestCount-optionalSQLInt64Value(row.FailedCount)) / float64(row.RequestCount)
 	}
-	if percentiles.P50LatencyMS.Valid {
-		live.P50LatencyMS = &percentiles.P50LatencyMS.Float64
+	if row.P50LatencyMS.Valid {
+		live.P50LatencyMS = &row.P50LatencyMS.Float64
 	}
-	if percentiles.P95LatencyMS.Valid {
-		live.P95LatencyMS = &percentiles.P95LatencyMS.Float64
+	if row.P95LatencyMS.Valid {
+		live.P95LatencyMS = &row.P95LatencyMS.Float64
 	}
 	minutes := float64(windowSeconds) / 60
 	live.RPM = float64(row.RequestCount) / minutes
@@ -1184,7 +1104,7 @@ func usageObservabilityLiveSQL(db *gorm.DB, query UsageObservabilityRecordQuery,
 }
 
 func usageObservabilityTrendSQL(db *gorm.DB, query UsageObservabilityRecordQuery, interval string, location *time.Location, bounds usageObservabilityOverviewBounds) ([]UsageObservabilityTrendPoint, error) {
-	bucketExpr, bucketArgs := usageObservabilityTrendBucketUnixSQL(db, interval, location, query, bounds)
+	bucketExpr, bucketArgs := usageObservabilityTrendBucketUnixPostgres(interval, location, query, bounds)
 	cacheReadTokensExpr := usageObservabilitySQLCacheReadTokens(`"usage"`)
 	accountingTotalTokensExpr := usageObservabilitySQLAccountingTotalTokens(`"usage"`)
 	baseSelect := fmt.Sprintf(`
@@ -1245,9 +1165,7 @@ func usageObservabilityTrendSQL(db *gorm.DB, query UsageObservabilityRecordQuery
 			SUM(trend_source.unclassified_tokens) AS unclassified_tokens,
 			SUM(trend_source.amount) AS total_amount,
 			AVG(CASE WHEN trend_source.latency_ms >= 0 THEN trend_source.latency_ms END) AS avg_latency_ms`
-	if usageObservabilityIsPostgres(db) {
-		selectSQL += ", " + usageObservabilityPostgresPercentile("trend_source.latency_ms", 95) + " AS p95_latency_ms"
-	}
+	selectSQL += ", " + usageObservabilityPostgresPercentile("trend_source.latency_ms", 95) + " AS p95_latency_ms"
 	var rows []usageObservabilityTrendBucketRow
 	if errFind := db.Table("(?) AS trend_source", base).
 		Select(selectSQL).
@@ -1257,52 +1175,10 @@ func usageObservabilityTrendSQL(db *gorm.DB, query UsageObservabilityRecordQuery
 		return nil, errFind
 	}
 
-	percentiles := make(map[int64]sql.NullFloat64, len(rows))
-	if usageObservabilityIsPostgres(db) {
-		for _, row := range rows {
-			percentiles[row.BucketUnix] = row.P95LatencyMS
-		}
-	} else {
-		var errPercentiles error
-		percentiles, errPercentiles = usageObservabilityTrendP95SQL(db, query, bucketExpr, bucketArgs)
-		if errPercentiles != nil {
-			return nil, errPercentiles
-		}
-	}
-	return usageObservabilityTrendFromBucketRows(rows, percentiles, interval, location), nil
+	return usageObservabilityTrendFromBucketRows(rows, interval, location), nil
 }
 
-func usageObservabilityTrendP95SQL(db *gorm.DB, query UsageObservabilityRecordQuery, bucketExpr string, bucketArgs []any) (map[int64]sql.NullFloat64, error) {
-	baseSelect := fmt.Sprintf(`
-		%s AS bucket_unix,
-		"usage"."latency_ms" AS latency_ms`, bucketExpr)
-	base := usageObservabilityNarrowUsageScope(db.Table("usage"), query).
-		Select(baseSelect, bucketArgs...).
-		Where(`"usage"."latency_ms" >= ?`, 0)
-	ranked := db.Table("(?) AS trend_latency", base).
-		Select(`
-			trend_latency.bucket_unix AS bucket_unix,
-			trend_latency.latency_ms AS latency_ms,
-			COUNT(*) OVER (PARTITION BY trend_latency.bucket_unix) AS latency_count,
-			ROW_NUMBER() OVER (PARTITION BY trend_latency.bucket_unix ORDER BY trend_latency.latency_ms ASC) AS latency_rank`)
-	var rows []usageObservabilityTrendPercentileRow
-	if errScan := db.Table("(?) AS ranked_latency", ranked).
-		Select(`
-			ranked_latency.bucket_unix AS bucket_unix,
-			MIN(ranked_latency.latency_ms) AS p95_latency_ms`).
-		Where("ranked_latency.latency_rank * 100 >= ranked_latency.latency_count * 95").
-		Group("ranked_latency.bucket_unix").
-		Scan(&rows).Error; errScan != nil {
-		return nil, errScan
-	}
-	percentiles := make(map[int64]sql.NullFloat64, len(rows))
-	for index := range rows {
-		percentiles[rows[index].BucketUnix] = rows[index].P95LatencyMS
-	}
-	return percentiles, nil
-}
-
-func usageObservabilityTrendFromBucketRows(rows []usageObservabilityTrendBucketRow, percentiles map[int64]sql.NullFloat64, interval string, location *time.Location) []UsageObservabilityTrendPoint {
+func usageObservabilityTrendFromBucketRows(rows []usageObservabilityTrendBucketRow, interval string, location *time.Location) []UsageObservabilityTrendPoint {
 	points := make([]UsageObservabilityTrendPoint, 0, len(rows))
 	for index := range rows {
 		start, end := usageObservabilityBucketRange(time.Unix(rows[index].BucketUnix, 0).UTC(), interval, location)
@@ -1340,7 +1216,7 @@ func usageObservabilityTrendFromBucketRows(rows []usageObservabilityTrendBucketR
 			avg := rows[index].AvgLatencyMS.Float64
 			point.AvgLatencyMS = &avg
 		}
-		if percentile, ok := percentiles[rows[index].BucketUnix]; ok && percentile.Valid {
+		if percentile := rows[index].P95LatencyMS; percentile.Valid {
 			p95 := percentile.Float64
 			point.P95LatencyMS = &p95
 		}
@@ -1386,100 +1262,6 @@ func usageObservabilityFillTrend(points []UsageObservabilityTrendPoint, interval
 		cursor = next
 	}
 	return filled, nil
-}
-
-func usageObservabilityTrendBucketUnixSQL(db *gorm.DB, interval string, location *time.Location, query UsageObservabilityRecordQuery, bounds usageObservabilityOverviewBounds) (string, []any) {
-	bucketSeconds := int64(86400)
-	subtractSeconds := int64(0)
-	switch interval {
-	case "minute":
-		bucketSeconds = 60
-	case "hour":
-		bucketSeconds = 3600
-	case "week":
-		bucketSeconds = 604800
-		subtractSeconds = 4 * 86400
-	}
-	if db != nil && db.Dialector != nil && db.Dialector.Name() == "postgres" {
-		datePart := "day"
-		switch interval {
-		case "minute":
-			datePart = "minute"
-		case "hour":
-			datePart = "hour"
-		case "week":
-			datePart = "week"
-		}
-		timezoneName := "UTC"
-		if location != nil {
-			timezoneName = location.String()
-		}
-		if interval == "minute" || interval == "hour" {
-			// Keep the original instant's offset when the same local hour occurs twice.
-			expr := fmt.Sprintf(`CAST(EXTRACT(EPOCH FROM ("usage"."timestamp" - (timezone(?, "usage"."timestamp") - date_trunc('%s', timezone(?, "usage"."timestamp"))))) AS BIGINT)`, datePart)
-			if interval == "hour" && location != nil && location != time.UTC {
-				// Only a non-hour-aligned clock change needs a shorter first bucket.
-				start, end := usageObservabilityTrendCaseRange(query, bounds)
-				for at := start.In(location); !at.After(end); {
-					zoneStart, next := at.ZoneBounds()
-					if !zoneStart.IsZero() && zoneStart.Minute() != 0 {
-						_, last := usageObservabilityBucketRange(zoneStart, interval, location)
-						if !last.Before(start) {
-							expr = fmt.Sprintf(`CASE WHEN "usage"."timestamp" >= to_timestamp(%d) AND "usage"."timestamp" < to_timestamp(%d) THEN %d ELSE %s END`, zoneStart.Unix(), last.Unix()+1, zoneStart.Unix(), expr)
-						}
-					}
-					if next.IsZero() || !next.After(at) {
-						break
-					}
-					at = next
-				}
-			}
-			return expr, []any{timezoneName, timezoneName}
-		}
-		return fmt.Sprintf(`CAST(EXTRACT(EPOCH FROM (date_trunc('%s', timezone(?, "usage"."timestamp")) AT TIME ZONE ?)) AS BIGINT)`, datePart), []any{timezoneName, timezoneName}
-	}
-	if bucketCaseSQL, ok := usageObservabilitySQLiteTrendBucketCaseSQL(interval, location, query, bounds); ok {
-		return bucketCaseSQL, nil
-	}
-	offsetSeconds := int64(usageObservabilityTimezoneOffsetSeconds(location, query))
-	return `CAST(((CAST(strftime('%s', "usage"."timestamp") AS INTEGER) + ? - ?) / ?) AS INTEGER) * ? - ? + ?`, []any{offsetSeconds, subtractSeconds, bucketSeconds, bucketSeconds, offsetSeconds, subtractSeconds}
-}
-
-func usageObservabilitySQLiteTrendBucketCaseSQL(interval string, location *time.Location, query UsageObservabilityRecordQuery, bounds usageObservabilityOverviewBounds) (string, bool) {
-	if location == nil || location == time.UTC {
-		return "", false
-	}
-	rangeStart, rangeEnd := usageObservabilityTrendCaseRange(query, bounds)
-	if rangeStart.IsZero() || rangeEnd.IsZero() || rangeEnd.Before(rangeStart) {
-		return "", false
-	}
-	caseStart, _ := usageObservabilityBucketRange(rangeStart, interval, location)
-	_, caseEnd := usageObservabilityBucketRange(rangeEnd, interval, location)
-	if caseEnd.Before(rangeEnd) {
-		caseEnd = rangeEnd
-	}
-	partialHour := interval == "hour" && caseStart.In(location).Minute() != 0
-	if !partialHour && !usageObservabilityTimezoneOffsetChanges(location, caseStart, caseEnd) {
-		return "", false
-	}
-
-	usageUnixExpr := `CAST(strftime('%s', "usage"."timestamp") AS INTEGER)`
-	fallbackOffset := int64(usageObservabilityTimezoneOffsetSeconds(location, query))
-	fallbackSQL := usageObservabilitySQLiteTrendBucketOffsetSQL(interval, fallbackOffset)
-	segments := usageObservabilityTrendBucketCaseSegments(interval, location, caseStart, caseEnd)
-	if len(segments) == 0 {
-		return "", false
-	}
-
-	var builder strings.Builder
-	builder.WriteString("CASE")
-	for _, segment := range segments {
-		builder.WriteString(fmt.Sprintf(" WHEN %s >= %d AND %s < %d THEN %d", usageUnixExpr, segment.StartUnix, usageUnixExpr, segment.EndUnix, segment.BucketUnix))
-	}
-	builder.WriteString(" ELSE ")
-	builder.WriteString(fallbackSQL)
-	builder.WriteString(" END")
-	return builder.String(), true
 }
 
 type usageObservabilityTrendBucketCaseSegment struct {
@@ -1539,121 +1321,6 @@ func usageObservabilityTrendBucketCaseSegments(interval string, location *time.L
 		cursor = cursor.Add(step)
 	}
 	return segments
-}
-
-func usageObservabilitySQLiteTrendBucketOffsetSQL(interval string, offsetSeconds int64) string {
-	bucketSeconds := int64(86400)
-	subtractSeconds := int64(0)
-	switch interval {
-	case "minute":
-		bucketSeconds = 60
-	case "hour":
-		bucketSeconds = 3600
-	case "week":
-		bucketSeconds = 604800
-		subtractSeconds = 4 * 86400
-	}
-	return fmt.Sprintf(`CAST(((CAST(strftime('%%s', "usage"."timestamp") AS INTEGER) + %d - %d) / %d) AS INTEGER) * %d - %d + %d`, offsetSeconds, subtractSeconds, bucketSeconds, bucketSeconds, offsetSeconds, subtractSeconds)
-}
-
-func usageObservabilityTimezoneOffsetSeconds(location *time.Location, query UsageObservabilityRecordQuery) int {
-	if location == nil {
-		location = time.UTC
-	}
-	reference := time.Now().UTC()
-	if query.From != nil {
-		reference = query.From.UTC()
-	} else if query.To != nil {
-		reference = query.To.UTC()
-	}
-	_, offset := reference.In(location).Zone()
-	return offset
-}
-
-// Share grouped model rows between the request and token rankings. Only the
-// union of their winners needs a second pass for exact latency percentiles.
-func usageObservabilityModelRankingsSQLite(db *gorm.DB, query UsageObservabilityRecordQuery) ([]UsageObservabilityAggregateItem, []UsageObservabilityAggregateItem, error) {
-	grouped := db.Table("(?) AS scoped", usageObservabilityAggregateBaseQuery(db, query, "model")).
-		Select(usageObservabilityAggregateSQLSelect(false)).Group("scoped.aggregate_id")
-	byRequests := db.Table("model_aggregate AS scoped").Select("0 AS efficiency, scoped.*").
-		Order(usageObservabilityPreAggregatedSQLOrder("request_count", "desc")).Limit(10)
-	byTokens := db.Table("model_aggregate AS scoped").Select("1 AS efficiency, scoped.*").
-		Order(usageObservabilityPreAggregatedSQLOrder("total_tokens", "desc")).Limit(10)
-	// Materialize grouped rows, not raw usage. SQLite needs subquery aliases on
-	// the ordered, limited arms of a compound SELECT.
-	statement := `WITH model_aggregate AS MATERIALIZED (?),
-		by_requests AS (?), by_tokens AS (?)
-		SELECT * FROM (SELECT * FROM by_requests UNION ALL SELECT * FROM by_tokens) AS ranked
-		ORDER BY efficiency, CASE WHEN efficiency THEN accounting_total_tokens ELSE request_count END DESC,
-			last_used_at DESC, aggregate_label ASC`
-	var rows []struct {
-		Efficiency bool                           `gorm:"column:efficiency"`
-		Row        usageObservabilityAggregateRow `gorm:"embedded"`
-	}
-	if errScan := db.Raw(statement, grouped, byRequests, byTokens).Scan(&rows).Error; errScan != nil {
-		return nil, nil, errScan
-	}
-
-	// Only calculate P95 for the union of both lists' selected models.
-	selected := make([]usageObservabilityAggregateRow, 0, len(rows))
-	for index := range rows {
-		selected = append(selected, rows[index].Row)
-	}
-	p95Values, errP95 := usageObservabilityAggregateP95Values(db, query, "model", usageObservabilityAggregateRowIDs(selected))
-	if errP95 != nil {
-		return nil, nil, errP95
-	}
-	models := make([]UsageObservabilityAggregateItem, 0, 10)
-	efficiency := make([]UsageObservabilityAggregateItem, 0, 10)
-	for index := range rows {
-		row := &rows[index]
-		row.Row.P95LatencyMS = p95Values[row.Row.AggregateID]
-		item := usageObservabilityAggregateItemFromRow(&row.Row, "model")
-		if row.Efficiency {
-			efficiency = append(efficiency, item)
-		} else {
-			models = append(models, item)
-		}
-	}
-	return models, efficiency, nil
-}
-
-func usageObservabilityTopSQL(db *gorm.DB, query UsageObservabilityRecordQuery, models []UsageObservabilityAggregateItem) (UsageObservabilityTopGroups, error) {
-	users, errUsers := usageObservabilityAggregateItemsSQL(db, query, "user", "request_count", "desc", 10)
-	if errUsers != nil {
-		return UsageObservabilityTopGroups{}, errUsers
-	}
-	clientKeys, errClientKeys := usageObservabilityAggregateItemsSQL(db, query, "client_key", "request_count", "desc", 10)
-	if errClientKeys != nil {
-		return UsageObservabilityTopGroups{}, errClientKeys
-	}
-	credentials, errCredentials := usageObservabilityAggregateItemsSQL(db, query, "credential", "request_count", "desc", 10)
-	if errCredentials != nil {
-		return UsageObservabilityTopGroups{}, errCredentials
-	}
-	providers, errProviders := usageObservabilityAggregateItemsSQL(db, query, "provider", "request_count", "desc", 10)
-	if errProviders != nil {
-		return UsageObservabilityTopGroups{}, errProviders
-	}
-	endpoints, errEndpoints := usageObservabilityAggregateItemsSQL(db, query, "endpoint", "request_count", "desc", 10)
-	if errEndpoints != nil {
-		return UsageObservabilityTopGroups{}, errEndpoints
-	}
-	errorQuery := query
-	errorQuery.Status = "failed"
-	errors, errErrors := usageObservabilityAggregateItemsSQL(db, errorQuery, "status_code", "failed_count", "desc", 10)
-	if errErrors != nil {
-		return UsageObservabilityTopGroups{}, errErrors
-	}
-	return UsageObservabilityTopGroups{
-		Users:       users,
-		ClientKeys:  clientKeys,
-		Credentials: credentials,
-		Providers:   providers,
-		Models:      models,
-		Endpoints:   endpoints,
-		Errors:      errors,
-	}, nil
 }
 
 func usageObservabilityAggregateItemsSQL(db *gorm.DB, query UsageObservabilityRecordQuery, groupBy string, metric string, direction string, limit int) ([]UsageObservabilityAggregateItem, error) {
@@ -3197,24 +2864,6 @@ func usageObservabilityRecordFromRow(row *usageObservabilityRecordRow) UsageObse
 	return record
 }
 
-func usageObservabilityAggregateItemsFromRows(rows []usageObservabilityRecordRow, groupBy string) []UsageObservabilityAggregateItem {
-	accumulators := make(map[string]*usageObservabilityAggregateAccumulator)
-	for index := range rows {
-		key, item := usageObservabilityAggregateIdentity(&rows[index], groupBy)
-		accumulator := accumulators[key]
-		if accumulator == nil {
-			accumulator = &usageObservabilityAggregateAccumulator{Item: item}
-			accumulators[key] = accumulator
-		}
-		accumulator.add(&rows[index])
-	}
-	items := make([]UsageObservabilityAggregateItem, 0, len(accumulators))
-	for _, accumulator := range accumulators {
-		items = append(items, accumulator.result())
-	}
-	return items
-}
-
 func usageObservabilityAggregateItemFromRow(row *usageObservabilityAggregateRow, groupBy string) UsageObservabilityAggregateItem {
 	if row == nil {
 		return UsageObservabilityAggregateItem{}
@@ -3383,228 +3032,6 @@ func usageObservabilityAggregateCredentialStatus(row *usageObservabilityAggregat
 	return ""
 }
 
-func usageObservabilityAggregateIdentity(row *usageObservabilityRecordRow, groupBy string) (string, UsageObservabilityAggregateItem) {
-	switch groupBy {
-	case "user":
-		id := usageObservabilityUintID(row.ClientUserID)
-		label := firstNonEmptyUsageObservabilityString(row.Username, id, "Unknown user")
-		return id, UsageObservabilityAggregateItem{
-			ID:    id,
-			Label: label,
-			Metadata: map[string]any{
-				"user_id":  optionalUintMapValue(row.ClientUserID),
-				"username": strings.TrimSpace(row.Username),
-			},
-		}
-	case "client_key":
-		id := usageObservabilityUintID(row.ClientAPIKeyID)
-		label := firstNonEmptyUsageObservabilityString(row.ClientAPIKeyLabel, row.ClientAPIKeyMasked, id, "Unknown client key")
-		return id, UsageObservabilityAggregateItem{
-			ID:    id,
-			Label: label,
-			Metadata: map[string]any{
-				"api_key_id":     optionalUintMapValue(row.ClientAPIKeyID),
-				"api_key_label":  strings.TrimSpace(row.ClientAPIKeyLabel),
-				"api_key_masked": firstNonEmptyUsageObservabilityString(row.ClientAPIKeyMasked, maskBillingAPIKey(row.RawAPIKey)),
-				"user_id":        optionalUintMapValue(row.ClientUserID),
-			},
-		}
-	case "credential":
-		credential := usageObservabilityCredential(row)
-		id := firstNonEmptyUsageObservabilityString(credential.CredentialID, "unknown")
-		label := firstNonEmptyUsageObservabilityString(credential.Label, credential.AuthIndex, id, "Unknown credential")
-		return id, UsageObservabilityAggregateItem{
-			ID:    id,
-			Label: label,
-			Metadata: map[string]any{
-				"credential_type": credential.CredentialType,
-				"provider":        credential.Provider,
-				"source":          credential.Source,
-				"status":          credential.Status,
-				"auth_index":      credential.AuthIndex,
-				"next_retry_at":   usageObservabilityOptionalTimeMapValue(credential.NextRetryAt),
-			},
-		}
-	case "model":
-		id := firstNonEmptyUsageObservabilityString(row.Model, "unknown")
-		return id, UsageObservabilityAggregateItem{
-			ID:    id,
-			Label: id,
-			Metadata: map[string]any{
-				"provider": strings.TrimSpace(row.Provider),
-			},
-		}
-	case "endpoint":
-		id := firstNonEmptyUsageObservabilityString(row.Endpoint, "unknown")
-		return id, UsageObservabilityAggregateItem{ID: id, Label: id, Metadata: map[string]any{}}
-	case "home_ip":
-		id := firstNonEmptyUsageObservabilityString(row.HomeIP, "unknown")
-		return id, UsageObservabilityAggregateItem{ID: id, Label: id, Metadata: map[string]any{}}
-	case "executor_type":
-		id := firstNonEmptyUsageObservabilityString(row.ExecutorType, "unknown")
-		return id, UsageObservabilityAggregateItem{ID: id, Label: id, Metadata: map[string]any{}}
-	case "status_code":
-		statusCode := usageObservabilityEffectiveStatusCode(row)
-		id := strconv.Itoa(statusCode)
-		return id, UsageObservabilityAggregateItem{
-			ID:    id,
-			Label: id,
-			Metadata: map[string]any{
-				"status": usageObservabilityRecordStatus(row.Failed),
-			},
-		}
-	default:
-		id := firstNonEmptyUsageObservabilityString(row.Provider, "unknown")
-		return id, UsageObservabilityAggregateItem{ID: id, Label: id, Metadata: map[string]any{}}
-	}
-}
-
-func usageObservabilityTotals(rows []usageObservabilityRecordRow) UsageObservabilityTotals {
-	accumulator := usageObservabilityAggregateAccumulator{}
-	userIDs := map[string]struct{}{}
-	clientKeyIDs := map[string]struct{}{}
-	credentialIDs := map[string]struct{}{}
-	models := map[string]struct{}{}
-	ttftValues := make([]int64, 0, len(rows))
-
-	for index := range rows {
-		row := &rows[index]
-		accumulator.add(row)
-		if id := usageObservabilityUintID(row.ClientUserID); id != "unknown" {
-			userIDs[id] = struct{}{}
-		}
-		if id := usageObservabilityUintID(row.ClientAPIKeyID); id != "unknown" {
-			clientKeyIDs[id] = struct{}{}
-		}
-		credential := usageObservabilityCredential(row)
-		if id := firstNonEmptyUsageObservabilityString(credential.CredentialID, "unknown"); id != "unknown" {
-			credentialIDs[id] = struct{}{}
-		}
-		if model := strings.TrimSpace(row.Model); model != "" {
-			models[model] = struct{}{}
-		}
-		if row.TTFTMS > 0 {
-			ttftValues = append(ttftValues, row.TTFTMS)
-		}
-	}
-
-	item := accumulator.result()
-	totals := UsageObservabilityTotals{
-		RequestCount:          item.RequestCount,
-		SuccessCount:          item.SuccessCount,
-		FailedCount:           item.FailedCount,
-		ErrorRate:             item.ErrorRate,
-		SuccessRate:           item.SuccessRate,
-		InputTokens:           item.InputTokens,
-		OutputTokens:          item.OutputTokens,
-		ReasoningTokens:       item.ReasoningTokens,
-		CachedTokens:          item.CachedTokens,
-		CacheReadTokens:       item.CacheReadTokens,
-		CacheCreationTokens:   item.CacheCreationTokens,
-		TotalTokens:           item.TotalTokens,
-		TokenBreakdown:        item.TokenBreakdown,
-		TotalAmount:           item.TotalAmount,
-		Currency:              item.Currency,
-		AvgLatencyMS:          item.AvgLatencyMS,
-		P95LatencyMS:          item.P95LatencyMS,
-		ActiveUserCount:       int64(len(userIDs)),
-		ActiveClientKeyCount:  int64(len(clientKeyIDs)),
-		ActiveCredentialCount: int64(len(credentialIDs)),
-		ActiveModelCount:      int64(len(models)),
-	}
-	if len(accumulator.LatencyValues) > 0 {
-		p50 := usageObservabilityPercentile(accumulator.LatencyValues, 0.50)
-		totals.P50LatencyMS = &p50
-	}
-	if len(ttftValues) > 0 {
-		var ttftTotal int64
-		for _, value := range ttftValues {
-			ttftTotal += value
-		}
-		avgTTFT := float64(ttftTotal) / float64(len(ttftValues))
-		totals.AvgTTFTMS = &avgTTFT
-	}
-	if totals.TotalAmount != nil && totals.TokenBreakdown.TotalTokens > 0 {
-		blended := *totals.TotalAmount * 1000000 / float64(totals.TokenBreakdown.TotalTokens)
-		totals.BlendedCostPer1M = &blended
-	}
-	return totals
-}
-
-func usageObservabilityLive(rows []usageObservabilityRecordRow, windowSeconds int) UsageObservabilityLiveSummary {
-	now := time.Now().UTC()
-	cutoff := now.Add(-time.Duration(windowSeconds) * time.Second)
-	windowRows := make([]usageObservabilityRecordRow, 0)
-	for _, row := range rows {
-		if !row.Timestamp.Before(cutoff) {
-			windowRows = append(windowRows, row)
-		}
-	}
-	totals := usageObservabilityTotals(windowRows)
-	live := UsageObservabilityLiveSummary{
-		WindowSeconds: windowSeconds,
-		ErrorRate:     totals.ErrorRate,
-		SuccessRate:   totals.SuccessRate,
-		P50LatencyMS:  totals.P50LatencyMS,
-		P95LatencyMS:  totals.P95LatencyMS,
-	}
-	if windowSeconds > 0 {
-		minutes := float64(windowSeconds) / 60
-		live.RPM = float64(totals.RequestCount) / minutes
-		live.TPM = float64(totals.TokenBreakdown.TotalTokens) / minutes
-	}
-	return live
-}
-
-func usageObservabilityTrend(rows []usageObservabilityRecordRow, interval string, location *time.Location) []UsageObservabilityTrendPoint {
-	type bucketAccumulator struct {
-		start       time.Time
-		end         time.Time
-		accumulator usageObservabilityAggregateAccumulator
-	}
-	if location == nil {
-		location = time.UTC
-	}
-	buckets := map[int64]*bucketAccumulator{}
-	for index := range rows {
-		row := &rows[index]
-		start, end := usageObservabilityBucketRange(row.Timestamp.UTC(), interval, location)
-		key := start.UnixNano()
-		bucket := buckets[key]
-		if bucket == nil {
-			bucket = &bucketAccumulator{start: start, end: end}
-			buckets[key] = bucket
-		}
-		bucket.accumulator.add(row)
-	}
-	points := make([]UsageObservabilityTrendPoint, 0, len(buckets))
-	for _, bucket := range buckets {
-		item := bucket.accumulator.result()
-		points = append(points, UsageObservabilityTrendPoint{
-			BucketStart:         bucket.start,
-			BucketEnd:           bucket.end,
-			RequestCount:        item.RequestCount,
-			SuccessCount:        item.SuccessCount,
-			FailedCount:         item.FailedCount,
-			InputTokens:         item.InputTokens,
-			OutputTokens:        item.OutputTokens,
-			ReasoningTokens:     item.ReasoningTokens,
-			CachedTokens:        item.CachedTokens,
-			CacheReadTokens:     item.CacheReadTokens,
-			CacheCreationTokens: item.CacheCreationTokens,
-			TotalTokens:         item.TotalTokens,
-			TokenBreakdown:      item.TokenBreakdown,
-			TotalAmount:         item.TotalAmount,
-			AvgLatencyMS:        item.AvgLatencyMS,
-			P95LatencyMS:        item.P95LatencyMS,
-		})
-	}
-	sort.Slice(points, func(i int, j int) bool {
-		return points[i].BucketStart.Before(points[j].BucketStart)
-	})
-	return points
-}
-
 func usageObservabilityActivity(trend []UsageObservabilityTrendPoint) []UsageObservabilityActivityPoint {
 	activity := make([]UsageObservabilityActivityPoint, 0, len(trend))
 	for _, point := range trend {
@@ -3626,211 +3053,6 @@ func usageObservabilityActivity(trend []UsageObservabilityTrendPoint) []UsageObs
 		})
 	}
 	return activity
-}
-
-func usageObservabilityTop(rows []usageObservabilityRecordRow) UsageObservabilityTopGroups {
-	return UsageObservabilityTopGroups{
-		Users:       usageObservabilityTopItems(rows, "user", "request_count", "desc", 10),
-		ClientKeys:  usageObservabilityTopItems(rows, "client_key", "request_count", "desc", 10),
-		Credentials: usageObservabilityTopItems(rows, "credential", "request_count", "desc", 10),
-		Providers:   usageObservabilityTopItems(rows, "provider", "request_count", "desc", 10),
-		Models:      usageObservabilityTopItems(rows, "model", "request_count", "desc", 10),
-		Endpoints:   usageObservabilityTopItems(rows, "endpoint", "request_count", "desc", 10),
-		Errors:      usageObservabilityTopItems(usageObservabilityFailedRows(rows), "status_code", "failed_count", "desc", 10),
-	}
-}
-
-func usageObservabilityTopItems(rows []usageObservabilityRecordRow, groupBy string, metric string, direction string, limit int) []UsageObservabilityAggregateItem {
-	items := usageObservabilityAggregateItemsFromRows(rows, groupBy)
-	sortUsageObservabilityAggregateItems(items, metric, direction)
-	if len(items) > limit {
-		return items[:limit]
-	}
-	return items
-}
-
-func usageObservabilityFailedRows(rows []usageObservabilityRecordRow) []usageObservabilityRecordRow {
-	out := make([]usageObservabilityRecordRow, 0)
-	for _, row := range rows {
-		if row.Failed {
-			out = append(out, row)
-		}
-	}
-	return out
-}
-
-func (a *usageObservabilityAggregateAccumulator) add(row *usageObservabilityRecordRow) {
-	a.Item.RequestCount++
-	if row.Failed {
-		a.Item.FailedCount++
-	} else {
-		a.Item.SuccessCount++
-	}
-	a.Item.InputTokens += row.DisplayInputTokens
-	a.Item.OutputTokens += row.DisplayOutputTokens
-	a.Item.ReasoningTokens += row.ReasoningTokens
-	a.Item.CachedTokens += row.CachedTokens
-	a.Item.CacheReadTokens += normalizedUsageCacheReadTokens(row.Provider, row.ExecutorType, row.CachedTokens, row.CacheReadTokens, row.CacheReadTokensPresent)
-	a.Item.CacheCreationTokens += row.CacheCreationTokens
-	a.Item.TotalTokens += row.TotalTokens
-	breakdown := usageTokenBreakdownFromObservabilityRow(row)
-	a.Item.TokenBreakdown = mergeUsageTokenBreakdowns(a.Item.TokenBreakdown, breakdown)
-	if row.TokenAccountingVersion == UsageTokenAccountingSchemaVersion {
-		a.CacheRateTokens += breakdown.Input.CacheReadTokens + breakdown.Input.CacheWriteTokens
-		a.CacheRateTotalTokens += breakdown.TotalTokens
-	} else {
-		a.CacheRateTokens += usageObservabilityCacheTokens(
-			normalizedUsageCacheReadTokens(row.Provider, row.ExecutorType, row.CachedTokens, row.CacheReadTokens, row.CacheReadTokensPresent),
-			row.CacheCreationTokens,
-		)
-		a.CacheRateTotalTokens += breakdown.TotalTokens
-	}
-	if row.Amount.Valid {
-		a.AmountTotal += row.Amount.Float64
-		a.AmountValid = true
-	}
-	if row.LatencyMS >= 0 {
-		a.LatencyValues = append(a.LatencyValues, row.LatencyMS)
-		a.LatencyTotal += row.LatencyMS
-	}
-	if a.Item.LastUsedAt == nil || row.Timestamp.After(*a.Item.LastUsedAt) {
-		timestamp := row.Timestamp.UTC()
-		a.Item.LastUsedAt = &timestamp
-	}
-}
-
-func usageTokenBreakdownFromObservabilityRow(row *usageObservabilityRecordRow) UsageTokenBreakdown {
-	if row == nil {
-		return newUnclassifiedUsageTokenBreakdown(0)
-	}
-	if row.TokenAccountingVersion == UsageTokenAccountingSchemaVersion {
-		return usageTokenBreakdownFromValues(
-			row.TokenAccountingQuality,
-			row.AccountingTotalTokens,
-			row.AccountingInputTokens,
-			row.UncachedInputTokens,
-			row.AccountingCacheReadTokens,
-			row.AccountingCacheWriteTokens,
-			row.AccountingOutputTokens,
-			row.NonReasoningOutputTokens,
-			row.AccountingReasoningTokens,
-			row.UnclassifiedTokens,
-		)
-	}
-	return usageTokenBreakdownFromLegacy(usageLegacyTokenCounters{
-		Provider:            row.Provider,
-		ExecutorType:        row.ExecutorType,
-		InputTokens:         row.InputTokens,
-		OutputTokens:        row.OutputTokens,
-		ReasoningTokens:     row.ReasoningTokens,
-		CacheReadTokens:     normalizedUsageCacheReadTokens(row.Provider, row.ExecutorType, row.CachedTokens, row.CacheReadTokens, row.CacheReadTokensPresent),
-		CacheCreationTokens: row.CacheCreationTokens,
-		TotalTokens:         row.TotalTokens,
-	})
-}
-
-func usageObservabilityCacheTokens(cacheReadTokens int64, cacheCreationTokens int64) int64 {
-	return cacheReadTokens + cacheCreationTokens
-}
-
-func (a *usageObservabilityAggregateAccumulator) result() UsageObservabilityAggregateItem {
-	item := a.Item
-	if item.RequestCount > 0 {
-		item.SuccessRate = float64(item.SuccessCount) / float64(item.RequestCount)
-		item.ErrorRate = float64(item.FailedCount) / float64(item.RequestCount)
-	}
-	if a.CacheRateTotalTokens > 0 {
-		item.CacheRate = float64(a.CacheRateTokens) / float64(a.CacheRateTotalTokens)
-	} else if item.TokenBreakdown.TotalTokens > 0 {
-		cacheTokens := item.TokenBreakdown.Input.CacheReadTokens + item.TokenBreakdown.Input.CacheWriteTokens
-		item.CacheRate = float64(cacheTokens) / float64(item.TokenBreakdown.TotalTokens)
-	}
-	if a.AmountValid {
-		amount := a.AmountTotal
-		item.TotalAmount = &amount
-		item.Currency = UsageObservabilityCurrencyCredits
-	}
-	if len(a.LatencyValues) > 0 {
-		avg := float64(a.LatencyTotal) / float64(len(a.LatencyValues))
-		p95 := usageObservabilityPercentile(a.LatencyValues, 0.95)
-		item.AvgLatencyMS = &avg
-		item.P95LatencyMS = &p95
-	}
-	return item
-}
-
-func sortUsageObservabilityAggregateItems(items []UsageObservabilityAggregateItem, metric string, direction string) {
-	metric = strings.TrimSpace(metric)
-	if metric == "" {
-		metric = "request_count"
-	}
-	desc := strings.TrimSpace(direction) != "asc"
-	sort.SliceStable(items, func(i int, j int) bool {
-		left := usageObservabilityAggregateMetricValue(&items[i], metric)
-		right := usageObservabilityAggregateMetricValue(&items[j], metric)
-		if left == right {
-			if items[i].LastUsedAt != nil && items[j].LastUsedAt != nil && !items[i].LastUsedAt.Equal(*items[j].LastUsedAt) {
-				return items[i].LastUsedAt.After(*items[j].LastUsedAt)
-			}
-			return items[i].Label < items[j].Label
-		}
-		if desc {
-			return left > right
-		}
-		return left < right
-	})
-}
-
-func usageObservabilityAggregateMetricValue(item *UsageObservabilityAggregateItem, metric string) float64 {
-	if item == nil {
-		return 0
-	}
-	switch metric {
-	case "total_tokens":
-		return float64(item.TokenBreakdown.TotalTokens)
-	case "total_amount":
-		if item.TotalAmount == nil {
-			return 0
-		}
-		return *item.TotalAmount
-	case "failed_count":
-		return float64(item.FailedCount)
-	case "avg_latency_ms":
-		if item.AvgLatencyMS == nil {
-			return 0
-		}
-		return *item.AvgLatencyMS
-	case "p95_latency_ms":
-		if item.P95LatencyMS == nil {
-			return 0
-		}
-		return *item.P95LatencyMS
-	default:
-		return float64(item.RequestCount)
-	}
-}
-
-func usageObservabilityPercentile(values []int64, percentile float64) float64 {
-	if len(values) == 0 {
-		return 0
-	}
-	sortedValues := append([]int64(nil), values...)
-	sort.Slice(sortedValues, func(i int, j int) bool {
-		return sortedValues[i] < sortedValues[j]
-	})
-	index := int(math.Ceil(percentile*float64(len(sortedValues)))) - 1
-	if index < 0 {
-		index = 0
-	}
-	if index >= len(sortedValues) {
-		index = len(sortedValues) - 1
-	}
-	return float64(sortedValues[index])
-}
-
-func usageObservabilityOverviewInterval(requested string, from *time.Time, to *time.Time, rows []usageObservabilityRecordRow) string {
-	start, end := usageObservabilityRangeBounds(from, to, rows)
-	return usageObservabilityOverviewIntervalFromTimes(requested, start, end)
 }
 
 func usageObservabilityOverviewIntervalFromBounds(requested string, from *time.Time, to *time.Time, bounds usageObservabilityOverviewBounds) string {
@@ -3943,27 +3165,6 @@ func usageObservabilityLastIncludedTime(start time.Time, end time.Time, endExclu
 	return end, true
 }
 
-func usageObservabilityRangeTime(value *time.Time, rows []usageObservabilityRecordRow, first bool) string {
-	start, end := usageObservabilityRangeBounds(nil, nil, rows)
-	if value != nil {
-		if first {
-			start = value.UTC()
-		} else {
-			end = value.UTC()
-		}
-	}
-	if first {
-		if start.IsZero() {
-			return ""
-		}
-		return start.UTC().Format(time.RFC3339Nano)
-	}
-	if end.IsZero() {
-		return ""
-	}
-	return end.UTC().Format(time.RFC3339Nano)
-}
-
 func usageObservabilityRangeTimeFromBounds(value *time.Time, bounds usageObservabilityOverviewBounds, first bool) string {
 	start, end := usageObservabilityBoundsTimes(bounds)
 	if value != nil {
@@ -4013,27 +3214,6 @@ func usageObservabilityLocation(timezone string) *time.Location {
 	return location
 }
 
-func usageObservabilityRangeBounds(from *time.Time, to *time.Time, rows []usageObservabilityRecordRow) (time.Time, time.Time) {
-	var start time.Time
-	var end time.Time
-	if from != nil {
-		start = from.UTC()
-	}
-	if to != nil {
-		end = to.UTC()
-	}
-	for _, row := range rows {
-		timestamp := row.Timestamp.UTC()
-		if start.IsZero() || timestamp.Before(start) {
-			start = timestamp
-		}
-		if end.IsZero() || timestamp.After(end) {
-			end = timestamp
-		}
-	}
-	return start, end
-}
-
 func usageObservabilityBucketRange(timestamp time.Time, interval string, location *time.Location) (time.Time, time.Time) {
 	if location == nil {
 		location = time.UTC
@@ -4058,13 +3238,25 @@ func usageObservabilityBucketRange(timestamp time.Time, interval string, locatio
 		if !zoneEnd.IsZero() && !zoneEnd.After(end) {
 			end = zoneEnd.Add(-time.Nanosecond)
 		}
-	case "week":
-		daysSinceMonday := (int(local.Weekday()) + 6) % 7
-		start = time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, location).AddDate(0, 0, -daysSinceMonday)
-		end = start.AddDate(0, 0, 7).Add(-time.Nanosecond)
 	default:
-		start = time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, location)
-		end = start.AddDate(0, 0, 1).Add(-time.Nanosecond)
+		day, span := local.Day(), 1
+		if interval == "week" {
+			day -= (int(local.Weekday()) + 6) % 7
+			span = 7
+		}
+		// Construct both dates independently: some zones skip midnight,
+		// and adding a day to 01:00 would shift the next boundary too.
+		boundary := func(d int) time.Time {
+			at := time.Date(local.Year(), local.Month(), d, 0, 0, 0, 0, location)
+			if at.Hour() == 23 {
+				_, next := at.ZoneBounds()
+				if !next.IsZero() && next.Sub(at) <= time.Hour {
+					return next
+				}
+			}
+			return at
+		}
+		start, end = boundary(day), boundary(day+span).Add(-time.Nanosecond)
 	}
 	return start.UTC(), end.UTC()
 }
@@ -4270,13 +3462,6 @@ func normalizeOptionalUint(value *uint) *uint {
 		return nil
 	}
 	return value
-}
-
-func usageObservabilityUintID(value *uint) string {
-	if value == nil || *value == 0 {
-		return "unknown"
-	}
-	return strconv.FormatUint(uint64(*value), 10)
 }
 
 func optionalUintMapValue(value *uint) any {

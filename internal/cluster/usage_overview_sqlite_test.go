@@ -68,21 +68,22 @@ func TestSQLiteOverviewModelRankings(t *testing.T) {
 		"full": query, "filtered": filtered, "empty": missing, "half-open": halfOpen, "implicit-bounds": {Interval: "hour", Timezone: "UTC"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			db, errDB := repo.database()
-			if errDB != nil {
-				t.Fatal(errDB)
+			ctx := t.Context()
+			aggregateQuery := UsageObservabilityAggregateQuery{
+				From: q.From, To: q.To, Provider: q.Provider, Model: q.Model,
+				HomeIP: q.HomeIP, Endpoint: q.Endpoint, CredentialType: q.CredentialType,
+				GroupBy: "model", Metric: "request_count", Direction: "desc", Limit: 10,
 			}
-			recordQuery := usageObservabilityOverviewRecordQuery(q)
-			wantModels, errModels := usageObservabilityAggregateItemsSQL(db, recordQuery, "model", "request_count", "desc", 10)
-			wantEfficiency, errEfficiency := usageObservabilityAggregateItemsSQL(db, recordQuery, "model", "total_tokens", "desc", 10)
-			overview, errRank := repo.UsageObservabilityOverview(t.Context(), q)
+			wantModels, errModels := repo.ListUsageObservabilityAggregates(ctx, aggregateQuery)
+			aggregateQuery.Metric = "total_tokens"
+			wantEfficiency, errEfficiency := repo.ListUsageObservabilityAggregates(ctx, aggregateQuery)
+			overview, errRank := repo.UsageObservabilityOverview(ctx, q)
 			if errModels != nil || errEfficiency != nil || errRank != nil {
 				t.Fatalf("ranking errors: %v, %v, %v", errModels, errEfficiency, errRank)
 			}
-			if !reflect.DeepEqual(overview.Top.Models, wantModels) || !reflect.DeepEqual(overview.ModelEfficiency, wantEfficiency) {
-				t.Fatal("combined model rankings differ from independent queries")
-			}
-			if name == "full" && (len(wantModels) != 10 || len(wantEfficiency) != 10 || reflect.DeepEqual(wantModels, wantEfficiency)) {
+			assertOverviewJSONEqual(t, "top models", overview.Top.Models, wantModels.Items)
+			assertOverviewJSONEqual(t, "model efficiency", overview.ModelEfficiency, wantEfficiency.Items)
+			if name == "full" && (len(wantModels.Items) != 10 || len(wantEfficiency.Items) != 10 || reflect.DeepEqual(wantModels.Items, wantEfficiency.Items)) {
 				t.Fatal("fixture must exercise distinct top-10 lists")
 			}
 		})

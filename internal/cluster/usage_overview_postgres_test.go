@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -148,7 +149,7 @@ func TestUsageObservabilityOverviewPostgres(t *testing.T) {
 				}
 			}
 			location := usageObservabilityLocation(query.Timezone)
-			bucketExpr, bucketArgs := usageObservabilityTrendBucketUnixSQL(db, query.Interval, location, recordQuery, usageObservabilityOverviewBounds{})
+			bucketExpr, bucketArgs := usageObservabilityTrendBucketUnixPostgres(query.Interval, location, recordQuery, usageObservabilityOverviewBounds{})
 			wantTrendP95, errTrend := usageObservabilityTrendP95SQL(db, recordQuery, bucketExpr, bucketArgs)
 			if errTrend != nil {
 				t.Fatal(errTrend)
@@ -169,6 +170,104 @@ func TestUsageObservabilityOverviewPostgres(t *testing.T) {
 	if _, errOverview := repo.UsageObservabilityOverview(ctxCancelled, UsageObservabilityOverviewQuery{}); !errors.Is(errOverview, context.Canceled) {
 		t.Fatalf("cancelled overview error = %v", errOverview)
 	}
+}
+
+type usageObservabilityLatencyPercentileRow struct {
+	P50LatencyMS sql.NullFloat64 `gorm:"column:p50_latency_ms"`
+	P95LatencyMS sql.NullFloat64 `gorm:"column:p95_latency_ms"`
+}
+
+func usageObservabilityLatencyPercentilesSQL(db *gorm.DB, query UsageObservabilityRecordQuery) (usageObservabilityLatencyPercentileRow, error) {
+	base := usageObservabilityNarrowUsageScope(db.Table("usage"), query).
+		Select(`"usage"."latency_ms" AS latency_ms`).
+		Where(`"usage"."latency_ms" >= ?`, 0)
+	ranked := db.Table("(?) AS scoped_latency", base).
+		Select(`
+			scoped_latency.latency_ms AS latency_ms,
+			COUNT(*) OVER () AS latency_count,
+			ROW_NUMBER() OVER (ORDER BY scoped_latency.latency_ms ASC) AS latency_rank`)
+	var row usageObservabilityLatencyPercentileRow
+	if errScan := db.Table("(?) AS ranked_latency", ranked).
+		Select(`
+			MIN(CASE WHEN ranked_latency.latency_rank * 100 >= ranked_latency.latency_count * 50 THEN ranked_latency.latency_ms END) AS p50_latency_ms,
+			MIN(CASE WHEN ranked_latency.latency_rank * 100 >= ranked_latency.latency_count * 95 THEN ranked_latency.latency_ms END) AS p95_latency_ms`).
+		Scan(&row).Error; errScan != nil {
+		return usageObservabilityLatencyPercentileRow{}, errScan
+	}
+	return row, nil
+}
+
+func usageObservabilityTopSQL(db *gorm.DB, query UsageObservabilityRecordQuery, models []UsageObservabilityAggregateItem) (UsageObservabilityTopGroups, error) {
+	users, errUsers := usageObservabilityAggregateItemsSQL(db, query, "user", "request_count", "desc", 10)
+	if errUsers != nil {
+		return UsageObservabilityTopGroups{}, errUsers
+	}
+	clientKeys, errClientKeys := usageObservabilityAggregateItemsSQL(db, query, "client_key", "request_count", "desc", 10)
+	if errClientKeys != nil {
+		return UsageObservabilityTopGroups{}, errClientKeys
+	}
+	credentials, errCredentials := usageObservabilityAggregateItemsSQL(db, query, "credential", "request_count", "desc", 10)
+	if errCredentials != nil {
+		return UsageObservabilityTopGroups{}, errCredentials
+	}
+	providers, errProviders := usageObservabilityAggregateItemsSQL(db, query, "provider", "request_count", "desc", 10)
+	if errProviders != nil {
+		return UsageObservabilityTopGroups{}, errProviders
+	}
+	endpoints, errEndpoints := usageObservabilityAggregateItemsSQL(db, query, "endpoint", "request_count", "desc", 10)
+	if errEndpoints != nil {
+		return UsageObservabilityTopGroups{}, errEndpoints
+	}
+	errorQuery := query
+	errorQuery.Status = "failed"
+	errors, errErrors := usageObservabilityAggregateItemsSQL(db, errorQuery, "status_code", "failed_count", "desc", 10)
+	if errErrors != nil {
+		return UsageObservabilityTopGroups{}, errErrors
+	}
+	return UsageObservabilityTopGroups{
+		Users:       users,
+		ClientKeys:  clientKeys,
+		Credentials: credentials,
+		Providers:   providers,
+		Models:      models,
+		Endpoints:   endpoints,
+		Errors:      errors,
+	}, nil
+}
+
+type usageObservabilityTrendPercentileRow struct {
+	BucketUnix   int64           `gorm:"column:bucket_unix"`
+	P95LatencyMS sql.NullFloat64 `gorm:"column:p95_latency_ms"`
+}
+
+func usageObservabilityTrendP95SQL(db *gorm.DB, query UsageObservabilityRecordQuery, bucketExpr string, bucketArgs []any) (map[int64]sql.NullFloat64, error) {
+	baseSelect := fmt.Sprintf(`
+		%s AS bucket_unix,
+		"usage"."latency_ms" AS latency_ms`, bucketExpr)
+	base := usageObservabilityNarrowUsageScope(db.Table("usage"), query).
+		Select(baseSelect, bucketArgs...).
+		Where(`"usage"."latency_ms" >= ?`, 0)
+	ranked := db.Table("(?) AS trend_latency", base).
+		Select(`
+			trend_latency.bucket_unix AS bucket_unix,
+			trend_latency.latency_ms AS latency_ms,
+			COUNT(*) OVER (PARTITION BY trend_latency.bucket_unix) AS latency_count,
+			ROW_NUMBER() OVER (PARTITION BY trend_latency.bucket_unix ORDER BY trend_latency.latency_ms ASC) AS latency_rank`)
+	var rows []usageObservabilityTrendPercentileRow
+	if errScan := db.Table("(?) AS ranked_latency", ranked).
+		Select(`
+			ranked_latency.bucket_unix AS bucket_unix,
+			MIN(ranked_latency.latency_ms) AS p95_latency_ms`).
+		Where("ranked_latency.latency_rank * 100 >= ranked_latency.latency_count * 95").
+		Group("ranked_latency.bucket_unix").
+		Scan(&rows).Error; errScan != nil {
+		return nil, errScan
+	}
+	percentiles := make(map[int64]sql.NullFloat64, len(rows))
+	for index := range rows {
+		percentiles[rows[index].BucketUnix] = rows[index].P95LatencyMS
+	}
+	return percentiles, nil
 }
 
 type overviewQueryCounter struct {
@@ -211,20 +310,20 @@ func TestUsageObservabilityLiveSummary(t *testing.T) {
 				t.Fatal(errCreate)
 			}
 			from := now.Add(-time.Hour)
-			query := UsageObservabilityRecordQuery{From: &from, To: &now, Provider: "codex"}
-			got, errLive := usageObservabilityLiveSQL(db, query, 300)
+			query := UsageObservabilityOverviewQuery{From: &from, To: &now, Provider: "codex"}
+			got, errLive := repo.UsageObservabilityOverview(ctx, query)
 			if errLive != nil {
 				t.Fatal(errLive)
 			}
 			p50, p95 := 100.0, 400.0
 			want := UsageObservabilityLiveSummary{WindowSeconds: 300, RPM: 0.8, TPM: 49, ErrorRate: 0.25, SuccessRate: 0.75, P50LatencyMS: &p50, P95LatencyMS: &p95}
-			assertOverviewJSONEqual(t, "live summary", got, want)
+			assertOverviewJSONEqual(t, "live summary", got.Live, want)
 			query.From = &now
-			empty, errEmpty := usageObservabilityLiveSQL(db, query, 0)
+			empty, errEmpty := repo.UsageObservabilityOverview(ctx, query)
 			if errEmpty != nil {
 				t.Fatal(errEmpty)
 			}
-			assertOverviewJSONEqual(t, "empty live summary", empty, UsageObservabilityLiveSummary{WindowSeconds: 300})
+			assertOverviewJSONEqual(t, "empty live summary", empty.Live, UsageObservabilityLiveSummary{WindowSeconds: 300})
 		})
 	}
 }

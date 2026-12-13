@@ -928,10 +928,11 @@ func TestUsageObservabilityAggregateCacheRateUsesExplicitBuckets(t *testing.T) {
 		t.Fatalf("cache rate = %v, want 0.3", item.CacheRate)
 	}
 
-	accumulator := usageObservabilityAggregateAccumulator{Item: item}
-	accumulator.Item.CacheRate = 0
-	if result := accumulator.result(); result.CacheRate != 0.3 {
-		t.Fatalf("accumulator cache rate = %v, want 0.3", result.CacheRate)
+	group := sqliteOverviewGroup{}
+	group.tokens[sqliteOverviewAccountingTotal] = row.AccountingTotalTokens
+	group.tokens[sqliteOverviewCacheRate] = row.AccountingCacheReadTokens + row.AccountingCacheWriteTokens
+	if got := group.item("provider").CacheRate; got != item.CacheRate {
+		t.Fatalf("streaming cache rate = %v, want %v", got, item.CacheRate)
 	}
 }
 
@@ -952,10 +953,11 @@ func TestUsageObservabilityAggregateCacheRatePreservesCanonicalZeroRead(t *testi
 		t.Fatalf("cache rate = %v, want 0", item.CacheRate)
 	}
 
-	accumulator := usageObservabilityAggregateAccumulator{Item: item}
-	accumulator.Item.CacheRate = 1
-	if result := accumulator.result(); result.CacheRate != 0 {
-		t.Fatalf("accumulator cache rate = %v, want 0", result.CacheRate)
+	group := sqliteOverviewGroup{}
+	group.tokens[sqliteOverviewAccountingTotal] = row.AccountingTotalTokens
+	group.tokens[sqliteOverviewCacheRate] = row.AccountingCacheReadTokens + row.AccountingCacheWriteTokens
+	if got := group.item("provider").CacheRate; got != item.CacheRate {
+		t.Fatalf("streaming cache rate = %v, want %v", got, item.CacheRate)
 	}
 }
 
@@ -1076,10 +1078,11 @@ func TestUsageObservabilityLegacyTotalFallbackPreservesOpenAICompatibilityOverri
 		t.Fatalf("Create(usage) error = %v", errCreate)
 	}
 
-	totals, _, errTotals := usageObservabilityTotalsSQL(db, UsageObservabilityRecordQuery{Provider: record.Provider})
+	overviewResult, errTotals := repo.UsageObservabilityOverview(ctx, UsageObservabilityOverviewQuery{Provider: record.Provider})
 	if errTotals != nil {
-		t.Fatalf("usageObservabilityTotalsSQL() error = %v", errTotals)
+		t.Fatalf("UsageObservabilityOverview() error = %v", errTotals)
 	}
+	totals := overviewResult.Totals
 	if totals.TokenBreakdown.TotalTokens != 100 {
 		t.Fatalf("accounting total tokens = %d, want 100", totals.TokenBreakdown.TotalTokens)
 	}
@@ -2030,10 +2033,11 @@ func TestUsageObservabilityCredentialAggregatesMergeRawIdentifiers(t *testing.T)
 		t.Fatalf("ascending first item = %+v, want raw-only", ascending.Items)
 	}
 
-	totals, _, errTotals := usageObservabilityTotalsSQL(db, UsageObservabilityRecordQuery{Provider: "openai"})
+	overviewResult, errTotals := repo.UsageObservabilityOverview(ctx, UsageObservabilityOverviewQuery{Provider: "openai"})
 	if errTotals != nil {
-		t.Fatalf("usageObservabilityTotalsSQL() error = %v", errTotals)
+		t.Fatalf("UsageObservabilityOverview() error = %v", errTotals)
 	}
+	totals := overviewResult.Totals
 	if totals.RequestCount != 4 || totals.ActiveCredentialCount != 2 {
 		t.Fatalf("totals requests/credentials = %d/%d, want 4/2", totals.RequestCount, totals.ActiveCredentialCount)
 	}

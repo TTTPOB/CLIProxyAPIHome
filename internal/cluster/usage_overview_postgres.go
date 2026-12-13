@@ -3,6 +3,7 @@ package cluster
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"gorm.io/gorm"
 )
@@ -29,6 +30,45 @@ func usageObservabilityIsPostgres(db *gorm.DB) bool {
 // and zero latency. Negative latencies remain excluded from the distribution.
 func usageObservabilityPostgresPercentile(column string, percentile int) string {
 	return fmt.Sprintf("percentile_disc(%d / 100.0) WITHIN GROUP (ORDER BY %s) FILTER (WHERE %s >= 0)", percentile, column, column)
+}
+
+func usageObservabilityTrendBucketUnixPostgres(interval string, location *time.Location, query UsageObservabilityRecordQuery, bounds usageObservabilityOverviewBounds) (string, []any) {
+	datePart := "day"
+	switch interval {
+	case "minute":
+		datePart = "minute"
+	case "hour":
+		datePart = "hour"
+	case "week":
+		datePart = "week"
+	}
+	timezoneName := "UTC"
+	if location != nil {
+		timezoneName = location.String()
+	}
+	if interval == "minute" || interval == "hour" {
+		// Keep the original instant's offset when the same local hour occurs twice.
+		expr := fmt.Sprintf(`CAST(EXTRACT(EPOCH FROM ("usage"."timestamp" - (timezone(?, "usage"."timestamp") - date_trunc('%s', timezone(?, "usage"."timestamp"))))) AS BIGINT)`, datePart)
+		if interval == "hour" && location != nil && location != time.UTC {
+			// Only a non-hour-aligned clock change needs a shorter first bucket.
+			start, end := usageObservabilityTrendCaseRange(query, bounds)
+			for at := start.In(location); !at.After(end); {
+				zoneStart, next := at.ZoneBounds()
+				if !zoneStart.IsZero() && zoneStart.Minute() != 0 {
+					_, last := usageObservabilityBucketRange(zoneStart, interval, location)
+					if !last.Before(start) {
+						expr = fmt.Sprintf(`CASE WHEN "usage"."timestamp" >= to_timestamp(%d) AND "usage"."timestamp" < to_timestamp(%d) THEN %d ELSE %s END`, zoneStart.Unix(), last.Unix()+1, zoneStart.Unix(), expr)
+					}
+				}
+				if next.IsZero() || !next.After(at) {
+					break
+				}
+				at = next
+			}
+		}
+		return expr, []any{timezoneName, timezoneName}
+	}
+	return fmt.Sprintf(`CAST(EXTRACT(EPOCH FROM (date_trunc('%s', timezone(?, "usage"."timestamp")) AT TIME ZONE ?)) AS BIGINT)`, datePart), []any{timezoneName, timezoneName}
 }
 
 // usageObservabilityOverviewGroupsPostgres computes percentiles in the same scan
