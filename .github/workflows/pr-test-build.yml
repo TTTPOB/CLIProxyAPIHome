@@ -2,12 +2,16 @@ name: pr-test-build
 
 on:
   pull_request:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: pr-test-build-${{ github.ref }}
+  group: pr-test-build-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:

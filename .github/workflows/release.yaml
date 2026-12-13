@@ -22,6 +22,7 @@ env:
 
 jobs:
   build-management-panel:
+    if: github.repository == 'router-for-me/CLIProxyAPIHome'
     name: build embedded management panel
     runs-on: ubuntu-latest
     steps:
