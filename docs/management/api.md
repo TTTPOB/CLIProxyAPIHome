@@ -3297,6 +3297,8 @@ Key `UsageRecordSummary` fields:
 
 Returns a usage overview with the applied range, short-window live snapshot, totals, trends, default top groups, and activity buckets.
 
+SQLite sums booked charges in units of 0.00000001 when the values and running total fit the ledger scale. Higher-precision historical values use compensated floating-point summation. A missing amount remains distinct from a recorded zero. Other endpoints that sum floating-point values in SQL can differ in the last digits.
+
 When clocks move back one hour, the two occurrences of a local minute or hour have distinct UTC bucket starts. Each request belongs to one bucket.
 
 Credential counts and rankings match nonempty `auth_index` values against non-deleted credentials by UUID, then index, then ID. If multiple credentials share a legacy alias, the first UUID in ascending order wins. Missing identifiers do not match credentials with empty aliases.
