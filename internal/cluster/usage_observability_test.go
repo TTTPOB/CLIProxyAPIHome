@@ -1571,6 +1571,60 @@ func TestUsageObservabilityHealthStatusContract(t *testing.T) {
 	}
 }
 
+func TestUsageObservabilityOverviewFallBack(t *testing.T) {
+	repo, closeRepo := newBillingTestRepository(t, t.Context())
+	defer closeRepo()
+	assertUsageOverviewFallBack(t, repo)
+}
+
+func TestUsageObservabilityOverviewPostgresFallBack(t *testing.T) {
+	assertUsageOverviewFallBack(t, newPostgresQuiescenceRepository(t))
+}
+
+func assertUsageOverviewFallBack(t *testing.T, repo *Repository) {
+	t.Helper()
+	db, errDB := repo.database()
+	if errDB != nil {
+		t.Fatal(errDB)
+	}
+	// 05:15 and 06:15 UTC are both 01:15 in New York, one hour apart.
+	from := time.Date(2026, time.November, 1, 5, 0, 0, 0, time.UTC)
+	to := from.Add(3 * time.Hour)
+	for _, minute := range []int{15, 75, 75, 135, 180} {
+		at := from.Add(time.Duration(minute) * time.Minute)
+		record := UsageRecord{Timestamp: at, CreatedAt: at, Model: "fall-back", LatencyMS: int64(minute), PayloadJSON: JSONB(`{}`)}
+		if errCreate := db.Create(&record).Error; errCreate != nil {
+			t.Fatal(errCreate)
+		}
+	}
+	for _, tc := range []struct {
+		interval string
+		step     time.Duration
+		counts   map[int]int64
+	}{
+		{"hour", time.Hour, map[int]int64{0: 1, 1: 2, 2: 1}},
+		{"minute", time.Minute, map[int]int64{15: 1, 75: 2, 135: 1}},
+	} {
+		t.Run(tc.interval, func(t *testing.T) {
+			overview, errOverview := repo.UsageObservabilityOverview(t.Context(), UsageObservabilityOverviewQuery{
+				From: &from, To: &to, Interval: tc.interval, Timezone: "America/New_York",
+			})
+			if errOverview != nil {
+				t.Fatal(errOverview)
+			}
+			if len(overview.Trend) != int(to.Sub(from)/tc.step) || overview.Totals.RequestCount != 4 {
+				t.Fatalf("got %d buckets and %d requests, want %d buckets and 4 requests", len(overview.Trend), overview.Totals.RequestCount, to.Sub(from)/tc.step)
+			}
+			for i, point := range overview.Trend {
+				start := from.Add(time.Duration(i) * tc.step)
+				if !point.BucketStart.Equal(start) || point.RequestCount != tc.counts[i] {
+					t.Fatalf("bucket %d: got %v with %d requests, want %v with %d", i, point.BucketStart, point.RequestCount, start, tc.counts[i])
+				}
+			}
+		})
+	}
+}
+
 func TestUsageObservabilityOverviewSQLiteTrendNamedTimezoneDST(t *testing.T) {
 	t.Parallel()
 

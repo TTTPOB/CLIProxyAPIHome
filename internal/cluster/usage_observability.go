@@ -1416,6 +1416,10 @@ func usageObservabilityTrendBucketUnixSQL(db *gorm.DB, interval string, location
 		if location != nil {
 			timezoneName = location.String()
 		}
+		if interval == "minute" || interval == "hour" {
+			// Keep the original instant's offset when the same local hour occurs twice.
+			return fmt.Sprintf(`CAST(EXTRACT(EPOCH FROM ("usage"."timestamp" - (timezone(?, "usage"."timestamp") - date_trunc('%s', timezone(?, "usage"."timestamp"))))) AS BIGINT)`, datePart), []any{timezoneName, timezoneName}
+		}
 		return fmt.Sprintf(`CAST(EXTRACT(EPOCH FROM (date_trunc('%s', timezone(?, "usage"."timestamp")) AT TIME ZONE ?)) AS BIGINT)`, datePart), []any{timezoneName, timezoneName}
 	}
 	if bucketCaseSQL, ok := usageObservabilitySQLiteTrendBucketCaseSQL(interval, location, query, bounds); ok {
@@ -4014,10 +4018,12 @@ func usageObservabilityBucketRange(timestamp time.Time, interval string, locatio
 	var end time.Time
 	switch interval {
 	case "minute":
-		start = time.Date(local.Year(), local.Month(), local.Day(), local.Hour(), local.Minute(), 0, 0, location)
+		// Subtract elapsed time instead of reconstructing an ambiguous wall
+		// clock reading during the repeated hour at the end of DST.
+		start = local.Add(-time.Duration(local.Second())*time.Second - time.Duration(local.Nanosecond()))
 		end = start.Add(time.Minute - time.Nanosecond)
 	case "hour":
-		start = time.Date(local.Year(), local.Month(), local.Day(), local.Hour(), 0, 0, 0, location)
+		start = local.Add(-time.Duration(local.Minute())*time.Minute - time.Duration(local.Second())*time.Second - time.Duration(local.Nanosecond()))
 		end = start.Add(time.Hour - time.Nanosecond)
 	case "week":
 		daysSinceMonday := (int(local.Weekday()) + 6) % 7
