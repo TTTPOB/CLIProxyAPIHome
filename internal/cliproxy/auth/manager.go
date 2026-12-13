@@ -1802,8 +1802,15 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 	registryRef := registry.GetGlobalRegistry()
 
 	tried := cloneAuthIDSet(excludedAuthIDs)
+	// Keep snapshot exhaustion distinct from temporary retry and admission
+	// exclusions when deciding whether to preserve an affinity binding.
+	var quotaExcluded map[string]struct{}
 	if m.quotaGate != nil {
-		m.quotaGate.Exclude(tried)
+		quotaExcluded = make(map[string]struct{})
+		m.quotaGate.Exclude(quotaExcluded)
+		for id := range quotaExcluded {
+			tried[id] = struct{}{}
+		}
 	}
 	for {
 		opts.SessionAffinity.Reset()
@@ -1852,6 +1859,9 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 				continue
 			}
 			pinnedAllowed := authAllowedByID(candidate.ID, allowedAuthIDs)
+			if _, exhausted := quotaExcluded[candidate.ID]; exhausted {
+				continue
+			}
 			if transientAuthIDs != nil && pinnedAllowed && credentialPolicyAllows(credentialPolicy, candidate) {
 				resolved := m.resolveDispatchModel(candidate, routeModel)
 				if resolved.Model != "" {

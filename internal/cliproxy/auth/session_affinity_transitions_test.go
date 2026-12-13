@@ -134,10 +134,17 @@ func TestManagerSessionAffinityExcludedProviderProtection(t *testing.T) {
 	}
 }
 
+type affinityQuotaGate struct {
+	QuotaGate
+	blocked string
+}
+
+func (g affinityQuotaGate) Exclude(ids map[string]struct{}) { ids[g.blocked] = struct{}{} }
+
 func TestManagerSessionAffinityStateTransitions(t *testing.T) {
 	for _, strategy := range []string{"fill-first", "weighted-round-robin"} {
 		for _, mode := range []string{"any", "quota", "never"} {
-			for _, scenario := range []string{"transient", "quota", "expired-quota-admission", "expired-forbidden-retry", "other-model-quota-admission", "refresh", "disabled", "expired-binding"} {
+			for _, scenario := range []string{"transient", "quota", "snapshot-quota", "expired-quota-admission", "expired-forbidden-retry", "other-model-quota-admission", "refresh", "disabled", "expired-binding"} {
 				t.Run(strategy+"/"+mode+"/"+scenario, func(t *testing.T) {
 					ctx := t.Context()
 					store := NewSessionCache(time.Hour)
@@ -172,6 +179,11 @@ func TestManagerSessionAffinityStateTransitions(t *testing.T) {
 					blocked.ModelStates = map[string]*ModelState{"transition-model": state}
 					permanent := false
 					switch scenario {
+					case "snapshot-quota":
+						permanent = true
+						blocked.ModelStates = nil
+						manager.SetQuotaGate(affinityQuotaGate{blocked: a.ID})
+						registerDispatchTestAuth(t, manager, &Auth{ID: "transition-c", Provider: "codex", Status: StatusActive}, "transition-model")
 					case "quota":
 						permanent = true
 						state.LastError.HTTPStatus = 429
@@ -213,6 +225,9 @@ func TestManagerSessionAffinityStateTransitions(t *testing.T) {
 							t.Fatalf("never dispatch=%+v error=%v", decision, errDispatch)
 						}
 					} else {
+						if scenario == "snapshot-quota" && decision != nil && decision.Auth.ID == "transition-c" {
+							b = decision.Auth
+						}
 						if errDispatch != nil || decision == nil || decision.Auth.ID != b.ID {
 							t.Fatalf("failover=%+v error=%v", decision, errDispatch)
 						}
@@ -233,6 +248,7 @@ func TestManagerSessionAffinityStateTransitions(t *testing.T) {
 					}
 					// Recovery must return to the preserved credential, but never undo
 					// a deliberate rebind. Use a new selector to emulate another Home.
+					manager.SetQuotaGate(nil)
 					if _, errUpdate := manager.Update(ctx, a); errUpdate != nil {
 						t.Fatal(errUpdate)
 					}
