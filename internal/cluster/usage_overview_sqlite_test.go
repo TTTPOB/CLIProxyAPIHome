@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -41,6 +42,15 @@ func sqliteModelRankingsFixture(t testing.TB, n int) (*Repository, UsageObservab
 		t.Fatal(errSeed)
 	}
 	return NewRepository(db), UsageObservabilityOverviewQuery{From: &start, To: &end, Interval: "hour", Timezone: "UTC"}
+}
+
+func TestSQLiteOverviewPropagatesCancellation(t *testing.T) {
+	repo, query := sqliteModelRankingsFixture(t, 1)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := repo.UsageObservabilityOverview(ctx, query); !errors.Is(err, context.Canceled) {
+		t.Fatalf("overview error = %v, want context cancellation", err)
+	}
 }
 
 func TestSQLiteOverviewModelRankings(t *testing.T) {

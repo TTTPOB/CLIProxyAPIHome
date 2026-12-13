@@ -7,6 +7,20 @@ import (
 	"gorm.io/gorm"
 )
 
+func usageOverviewPostgres(db *gorm.DB, query UsageObservabilityOverviewQuery) (UsageObservabilityOverview, error) {
+	recordQuery := usageObservabilityOverviewRecordQuery(query)
+	overview, errSummary := usageOverviewSummarySQL(db, query, recordQuery)
+	if errSummary != nil {
+		return UsageObservabilityOverview{}, errSummary
+	}
+	var errGroups error
+	overview.Top, overview.ModelEfficiency, errGroups = usageObservabilityOverviewGroupsPostgres(db, recordQuery)
+	if errGroups != nil {
+		return UsageObservabilityOverview{}, errGroups
+	}
+	return overview, nil
+}
+
 func usageObservabilityIsPostgres(db *gorm.DB) bool {
 	return db != nil && db.Dialector != nil && db.Dialector.Name() == "postgres"
 }

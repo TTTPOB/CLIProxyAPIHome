@@ -824,13 +824,42 @@ func (r *Repository) ListUsageObservabilityAggregates(ctx context.Context, query
 	return UsageObservabilityAggregateResult{Items: items, Total: total}, nil
 }
 
+// The repository supplies a context-bound connection. Each backend owns the
+// entire overview so it can combine work across sections in a single scan.
+type usageOverviewFunc func(*gorm.DB, UsageObservabilityOverviewQuery) (UsageObservabilityOverview, error)
+
 func (r *Repository) UsageObservabilityOverview(ctx context.Context, query UsageObservabilityOverviewQuery) (UsageObservabilityOverview, error) {
 	db, errDB := r.observabilityDatabase()
 	if errDB != nil {
 		return UsageObservabilityOverview{}, errDB
 	}
-	db = db.WithContext(contextOrBackground(ctx))
+	var overview usageOverviewFunc = usageOverviewSQLite
+	if usageObservabilityIsPostgres(db) {
+		overview = usageOverviewPostgres
+	}
+	return overview(db.WithContext(contextOrBackground(ctx)), query)
+}
+
+func usageOverviewSQLite(db *gorm.DB, query UsageObservabilityOverviewQuery) (UsageObservabilityOverview, error) {
 	recordQuery := usageObservabilityOverviewRecordQuery(query)
+	overview, errSummary := usageOverviewSummarySQL(db, query, recordQuery)
+	if errSummary != nil {
+		return UsageObservabilityOverview{}, errSummary
+	}
+	models, modelEfficiency, errModelEfficiency := usageObservabilityModelRankingsSQLite(db, recordQuery)
+	if errModelEfficiency != nil {
+		return UsageObservabilityOverview{}, errModelEfficiency
+	}
+	overview.ModelEfficiency = modelEfficiency
+	top, errTop := usageObservabilityTopSQL(db, recordQuery, models)
+	if errTop != nil {
+		return UsageObservabilityOverview{}, errTop
+	}
+	overview.Top = top
+	return overview, nil
+}
+
+func usageOverviewSummarySQL(db *gorm.DB, query UsageObservabilityOverviewQuery, recordQuery UsageObservabilityRecordQuery) (UsageObservabilityOverview, error) {
 	totals, bounds, errTotals := usageObservabilityTotalsSQL(db, recordQuery)
 	if errTotals != nil {
 		return UsageObservabilityOverview{}, errTotals
@@ -866,24 +895,6 @@ func (r *Repository) UsageObservabilityOverview(ctx context.Context, query Usage
 		return UsageObservabilityOverview{}, errTrend
 	}
 	overview.Activity = usageObservabilityActivity(overview.Trend)
-	if usageObservabilityIsPostgres(db) {
-		var errGroups error
-		overview.Top, overview.ModelEfficiency, errGroups = usageObservabilityOverviewGroupsPostgres(db, recordQuery)
-		if errGroups != nil {
-			return UsageObservabilityOverview{}, errGroups
-		}
-		return overview, nil
-	}
-	models, modelEfficiency, errModelEfficiency := usageObservabilityModelRankingsSQLite(db, recordQuery)
-	if errModelEfficiency != nil {
-		return UsageObservabilityOverview{}, errModelEfficiency
-	}
-	overview.ModelEfficiency = modelEfficiency
-	top, errTop := usageObservabilityTopSQL(db, recordQuery, models)
-	if errTop != nil {
-		return UsageObservabilityOverview{}, errTop
-	}
-	overview.Top = top
 	return overview, nil
 }
 
