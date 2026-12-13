@@ -77,7 +77,7 @@ func (h *Handler) CollectQuota(c *gin.Context) {
 		if value == "" {
 			continue
 		}
-		if _, ok := quotaRecollectProviders[value]; !ok {
+		if _, ok := quotaRecollectProviders[value]; !ok && !h.runtime.PluginHost().HasQuotaProviderContext(c.Request.Context(), value) {
 			respondQuotaHTTPError(c, http.StatusBadRequest, "INVALID_FILTER", "providers contains an unsupported value: "+value, false)
 			return
 		}

@@ -338,6 +338,13 @@ func run() int {
 	adapter := cluster.NewRuntimeAdapter(repo, clusterClientAddr)
 	clusterAdapter = adapter
 	rt.SetClusterAdapter(adapter)
+	gate := cluster.NewQuotaGate(repo)
+	if errLoadGate := gate.Load(runCtx); errLoadGate != nil {
+		log.WithError(errLoadGate).Error("failed to load quota blocks")
+		return 1
+	}
+	repo.SetQuotaSnapshotObserver(gate.Observe)
+	rt.CoreManager().SetQuotaGate(gate)
 	rt.SetConcurrencyAdmitter(newRuntimeConcurrencyAdmitter(repo, func() (cluster.HomeIncarnationID, bool) {
 		if coordinator == nil {
 			return cluster.HomeIncarnationID{}, false
@@ -431,7 +438,9 @@ func run() int {
 	userMailService.Start(runCtx)
 	quotaHomeID := net.JoinHostPort(clusterClientAddr, strconv.Itoa(clusterAdvertisedPort))
 	quotaCollector := quotacollector.NewCollector(repo, quotacollector.Options{
-		HomeID: quotaHomeID,
+		HomeID:           quotaHomeID,
+		PluginHost:       rt.PluginHost(),
+		RefreshQuotaGate: gate.Load,
 		GlobalProxyURLProvider: func() string {
 			currentConfig := rt.Config()
 			if currentConfig == nil {

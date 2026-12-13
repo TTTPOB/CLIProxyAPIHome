@@ -125,6 +125,7 @@ type Manager struct {
 	fullResolver       FullAuthResolver
 	pluginRefresher    PluginAuthRefresher
 	pluginScheduler    PluginScheduler
+	quotaGate          QuotaGate
 	autoRefreshHandler func(context.Context, *Auth) error
 
 	refreshCancel context.CancelFunc
@@ -1749,6 +1750,9 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 
 	if !m.hasPluginScheduler() && m.useSchedulerFastPath() {
 		tried := cloneAuthIDSet(excludedAuthIDs)
+		if m.quotaGate != nil {
+			m.quotaGate.Exclude(tried)
+		}
 		for {
 			auth, providerKey, errPick := m.scheduler.pickMixed(ctx, providers, routeModel, opts, tried)
 			if errPick != nil {
@@ -1798,6 +1802,9 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 	registryRef := registry.GetGlobalRegistry()
 
 	tried := cloneAuthIDSet(excludedAuthIDs)
+	if m.quotaGate != nil {
+		m.quotaGate.Exclude(tried)
+	}
 	for {
 		opts.SessionAffinity.Reset()
 		now := time.Now()
@@ -2029,6 +2036,10 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 }
 
 func (m *Manager) summarizeDispatchAvailability(providers []string, routeModel string, opts Options, excludedAuthIDs map[string]struct{}, defaultRequestRetry int) dispatchAvailabilitySummary {
+	if m != nil && m.quotaGate != nil && excludedAuthIDs == nil {
+		excludedAuthIDs = make(map[string]struct{})
+		m.quotaGate.Exclude(excludedAuthIDs)
+	}
 	if m != nil && m.scheduler != nil && !opts.positiveWeightOnly && !m.hasPluginScheduler() && m.useSchedulerFastPath() {
 		return m.scheduler.summarizeDispatchAvailability(providers, routeModel, opts, excludedAuthIDs, defaultRequestRetry)
 	}

@@ -10,6 +10,15 @@ import (
 	"time"
 )
 
+// QuotaGate mirrors credential-wide exclusions from the native quota repository.
+type QuotaGate interface {
+	Exclude(map[string]struct{})
+	Clear(context.Context, string, time.Time) (bool, error)
+}
+
+// SetQuotaGate installs the quota gate before dispatch starts.
+func (m *Manager) SetQuotaGate(gate QuotaGate) { m.quotaGate = gate }
+
 // ErrCooldownMutationUnsupported indicates that the auth store cannot apply an
 // atomic cooldown reset. Home requires atomic mutation so multiple instances
 // sharing one database cannot overwrite each other's credential state.
@@ -137,6 +146,13 @@ func (m *Manager) ClearQuotaCooldown(ctx context.Context, credentialID, model st
 	}
 
 	result.Cleared = mutation.changed
+	if requestedModel == "" && m.quotaGate != nil {
+		cleared, errClear := m.quotaGate.Clear(ctx, credentialID, now)
+		if errClear != nil {
+			return result, errClear
+		}
+		result.Cleared = result.Cleared || cleared
+	}
 	result.ClearedModels = append([]string(nil), transition.clearedModels...)
 	return result, nil
 }

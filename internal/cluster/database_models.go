@@ -10,7 +10,7 @@ import (
 // currentDatabaseVersion is shared by the live schema migration gate and the
 // portable snapshot format. Increment it for every required startup migration
 // or snapshot format change, and retain mappings for prior snapshot formats.
-const currentDatabaseVersion = 21
+const currentDatabaseVersion = 22
 
 // databaseModel describes one managed Home database table.
 type databaseModel struct {
@@ -429,6 +429,44 @@ type databaseSnapshotV15QuotaSnapshotRecord struct {
 
 func (databaseSnapshotV15QuotaSnapshotRecord) TableName() string { return "quota_snapshot" }
 
+// Freeze the portable quota row before dispatch exclusions were added.
+type databaseSnapshotV21QuotaSnapshotRecord struct {
+	CredentialID        string     `gorm:"column:credential_id;primaryKey;size:128"`
+	QuotaStatus         string     `gorm:"column:quota_status;not null;size:32;index"`
+	CollectionStatus    string     `gorm:"column:collection_status;not null;size:32;index"`
+	Source              string     `gorm:"column:source;size:32;index"`
+	ObservedAt          *time.Time `gorm:"column:observed_at;index"`
+	ExpiresAt           *time.Time `gorm:"column:expires_at;index"`
+	LastAttemptAt       *time.Time `gorm:"column:last_attempt_at"`
+	LastSuccessAt       *time.Time `gorm:"column:last_success_at"`
+	NextProbeAt         *time.Time `gorm:"column:next_probe_at;index"`
+	LastActiveProbeAt   *time.Time `gorm:"column:last_active_probe_at" json:"-"`
+	ProbeActivityAt     *time.Time `gorm:"column:probe_activity_at" json:"-"`
+	ConsecutiveFailure  int        `gorm:"column:consecutive_failures;not null;default:0"`
+	ErrorCode           string     `gorm:"column:error_code;size:128"`
+	ErrorMessage        string     `gorm:"column:error_message;size:500"`
+	ErrorRetryable      bool       `gorm:"column:error_retryable;not null;default:false"`
+	ErrorOccurredAt     *time.Time `gorm:"column:error_occurred_at"`
+	ErrorStatusCode     int        `gorm:"column:error_status_code;not null;default:0"`
+	ErrorRequestID      string     `gorm:"column:error_request_id;size:128"`
+	HomeID              string     `gorm:"column:home_id;size:256"`
+	HomeLabel           string     `gorm:"column:home_label;size:256"`
+	CPANodeID           string     `gorm:"column:cpa_node_id;size:256"`
+	CPANodeLabel        string     `gorm:"column:cpa_node_label;size:256"`
+	PlanName            string     `gorm:"column:plan_name;size:64"`
+	PlanPremium         *bool      `gorm:"column:plan_premium"`
+	PlanExpiresAt       *time.Time `gorm:"column:plan_expires_at"`
+	ResetCredits        JSONB      `gorm:"column:reset_credits"`
+	ProbeLeaseOwner     string     `gorm:"column:probe_lease_owner;size:256"`
+	ProbeLeaseExpiresAt *time.Time `gorm:"column:probe_lease_expires_at;index"`
+	ParserVersion       int        `gorm:"column:parser_version;not null;default:1"`
+	CollectorVersion    int        `gorm:"column:collector_version;not null;default:1"`
+	CreatedAt           time.Time  `gorm:"column:created_at"`
+	UpdatedAt           time.Time  `gorm:"column:updated_at"`
+}
+
+func (databaseSnapshotV21QuotaSnapshotRecord) TableName() string { return "quota_snapshot" }
+
 var databaseSnapshotV1Models = []databaseModel{
 	newDatabaseModel[databaseSnapshotV4AuthRecord]("auth", []string{"uuid"}, false, true),
 	newDatabaseModel[ConfigRecord]("config", []string{"key"}, false, true),
@@ -588,7 +626,7 @@ func databaseSnapshotV16ModelRegistry() []databaseModel {
 	models := append([]databaseModel(nil), databaseSnapshotV15Models...)
 	for index := range models {
 		if models[index].name == "quota_snapshot" {
-			models[index] = newDatabaseModel[QuotaSnapshotRecord]("quota_snapshot", []string{"credential_id"}, false, true)
+			models[index] = newDatabaseModel[databaseSnapshotV21QuotaSnapshotRecord]("quota_snapshot", []string{"credential_id"}, false, true)
 			break
 		}
 	}
@@ -601,11 +639,22 @@ func databaseSnapshotV17ModelRegistry() []databaseModel {
 	)
 }
 
-func currentDatabaseModels() []databaseModel {
+func databaseSnapshotV21ModelRegistry() []databaseModel {
 	models := append([]databaseModel(nil), databaseSnapshotV17Models...)
 	for index := range models {
 		if models[index].name == "usage" {
 			models[index] = newDatabaseModel[UsageRecord]("usage", []string{"id"}, true, true)
+			break
+		}
+	}
+	return models
+}
+
+func currentDatabaseModels() []databaseModel {
+	models := databaseSnapshotV21ModelRegistry()
+	for index := range models {
+		if models[index].name == "quota_snapshot" {
+			models[index] = newDatabaseModel[QuotaSnapshotRecord]("quota_snapshot", []string{"credential_id"}, false, true)
 			break
 		}
 	}
@@ -636,7 +685,7 @@ func databaseSnapshotModels(formatVersion int) ([]databaseModel, bool) {
 		return databaseSnapshotV17Models, true
 	case 18, 19:
 		// Version 19 only adds expiring Guardian selection metadata.
-		models := append([]databaseModel(nil), homeDatabaseModels...)
+		models := databaseSnapshotV21ModelRegistry()
 		for index := range models {
 			if models[index].name == "usage" {
 				models[index] = newDatabaseModel[databaseSnapshotV19UsageRecord]("usage", []string{"id"}, true, true)
@@ -644,8 +693,10 @@ func databaseSnapshotModels(formatVersion int) ([]databaseModel, bool) {
 			}
 		}
 		return models, true
-	case 20, currentDatabaseVersion:
+	case 20, 21:
 		// Version 21 only namespaces existing OpenAI-compatible provider keys.
+		return databaseSnapshotV21ModelRegistry(), true
+	case currentDatabaseVersion:
 		return homeDatabaseModels, true
 	default:
 		return nil, false

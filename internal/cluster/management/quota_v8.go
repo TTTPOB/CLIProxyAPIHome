@@ -1,6 +1,7 @@
 package management
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"sort"
@@ -59,6 +60,20 @@ func (h *Handler) GetQuotaProviders(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"providers": providers})
 }
 
+func (h *Handler) fetchPluginQuota(c *gin.Context, auth *coreauth.Auth, pluginID, provider string) (pluginapi.QuotaFetchResponse, bool, error) {
+	if collector, ok := h.quotaRecollect.(interface {
+		FetchPluginQuota(context.Context, *coreauth.Auth, string, string) (pluginapi.QuotaFetchResponse, bool, error)
+	}); ok {
+		return collector.FetchPluginQuota(c.Request.Context(), auth, pluginID, provider)
+	}
+	host := h.runtime.PluginHost()
+	req := pluginapi.QuotaFetchRequest{AuthID: auth.ID, AuthIndex: auth.Index, Provider: provider, Metadata: auth.Metadata, Attributes: auth.Attributes}
+	if pluginID != "" {
+		return host.FetchQuotaByPlugin(c.Request.Context(), pluginID, req)
+	}
+	return host.FetchQuota(c.Request.Context(), req)
+}
+
 // FetchCredentialQuota invokes a plugin quota provider or queues a Home collector.
 func (h *Handler) FetchCredentialQuota(c *gin.Context) {
 	var body credentialQuotaRequest
@@ -91,21 +106,7 @@ func (h *Handler) FetchCredentialQuota(c *gin.Context) {
 	}
 
 	if host != nil {
-		req := pluginapi.QuotaFetchRequest{
-			AuthIndex:  auth.Index,
-			AuthID:     auth.ID,
-			Provider:   provider,
-			Metadata:   auth.Metadata,
-			Attributes: auth.Attributes,
-		}
-		var quotaResp pluginapi.QuotaFetchResponse
-		var handled bool
-		var errFetch error
-		if pluginID != "" {
-			quotaResp, handled, errFetch = host.FetchQuotaByPlugin(c.Request.Context(), pluginID, req)
-		} else {
-			quotaResp, handled, errFetch = host.FetchQuota(c.Request.Context(), req)
-		}
+		quotaResp, handled, errFetch := h.fetchPluginQuota(c, auth, pluginID, provider)
 		if handled {
 			if errFetch != nil {
 				log.WithError(errFetch).Warnf("failed to fetch quota for credential %s", auth.Index)
@@ -280,13 +281,7 @@ func (h *Handler) fetchQuotaForPlugin(c *gin.Context, pluginID, authIndex string
 		return
 	}
 
-	quotaResp, handled, errFetch := host.FetchQuotaByPlugin(c.Request.Context(), pluginID, pluginapi.QuotaFetchRequest{
-		AuthIndex:  auth.Index,
-		AuthID:     auth.ID,
-		Provider:   auth.Provider,
-		Metadata:   auth.Metadata,
-		Attributes: auth.Attributes,
-	})
+	quotaResp, handled, errFetch := h.fetchPluginQuota(c, auth, pluginID, auth.Provider)
 	if !handled {
 		c.JSON(http.StatusNotFound, gin.H{"error": "quota provider not found for plugin"})
 		return

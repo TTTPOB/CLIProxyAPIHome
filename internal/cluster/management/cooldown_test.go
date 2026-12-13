@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -56,6 +57,51 @@ func managementQuotaState(now time.Time, delay time.Duration) *coreauth.ModelSta
 		LastError:      &coreauth.Error{Message: "quota exhausted", HTTPStatus: http.StatusTooManyRequests},
 		Quota:          coreauth.QuotaState{Exceeded: true, Reason: "quota", NextRecoverAt: next, BackoffLevel: 2},
 		UpdatedAt:      now,
+	}
+}
+
+func TestQuotaGateClearManagement(t *testing.T) {
+	for _, method := range []string{http.MethodDelete, http.MethodPost} {
+		t.Run(method, func(t *testing.T) {
+			const id = "quota-gate-clear"
+			handler, repo := newCooldownManagementHandler(t, &coreauth.Auth{ID: id, Index: id, Provider: "codex", Status: coreauth.StatusActive, Metadata: map[string]any{"type": "codex"}})
+			gate := cluster.NewQuotaGate(repo)
+			repo.SetQuotaSnapshotObserver(gate.Observe)
+			handler.runtime.CoreManager().SetQuotaGate(gate)
+			ctx := context.Background()
+			now := time.Now().UTC().Add(-time.Minute)
+			later := now.Add(time.Hour)
+			if ok, errWrite := repo.UpsertQuotaSnapshot(ctx, cluster.QuotaSnapshotWrite{CredentialID: id, QuotaStatus: "exhausted", CollectionStatus: "success", Source: "active_probe", ObservedAt: &now, LastSuccessAt: &now, NextProbeAt: &later, ReplaceWindows: true, Windows: []cluster.QuotaWindow{{ID: "codex-7d", Status: "exhausted", Scope: "account", ObservedAt: now}}}); errWrite != nil || !ok {
+				t.Fatalf("snapshot: %v %v", ok, errWrite)
+			}
+			blocked := map[string]struct{}{}
+			gate.Exclude(blocked)
+			if len(blocked) != 1 {
+				t.Fatal("missing block before reset")
+			}
+			engine := gin.New()
+			engine.DELETE("/credentials/:credential_id/cooldown", handler.ClearCredentialCooldown)
+			engine.POST("/routing/cooldown/reset", handler.ResetQuota)
+			req := httptest.NewRequest(method, "/credentials/"+id+"/cooldown", nil)
+			if method == http.MethodPost {
+				req = httptest.NewRequest(method, "/routing/cooldown/reset", strings.NewReader(`{"auth_index":"quota-gate-clear"}`))
+			}
+			res := httptest.NewRecorder()
+			engine.ServeHTTP(res, req)
+			if res.Code != http.StatusOK {
+				t.Fatalf("reset: %d %s", res.Code, res.Body.String())
+			}
+			blocked = map[string]struct{}{}
+			gate.Exclude(blocked)
+			if len(blocked) != 0 {
+				t.Fatal("still excluded after reset")
+			}
+			after := time.Now().UTC()
+			snapshot, errGet := repo.GetQuotaCredential(ctx, id, after)
+			if errGet != nil || snapshot.QuotaBlocked || snapshot.NextProbeAt == nil || snapshot.NextProbeAt.After(after) {
+				t.Fatalf("reset did not schedule recollection: %+v %v", snapshot, errGet)
+			}
+		})
 	}
 }
 

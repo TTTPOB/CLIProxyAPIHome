@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginhost"
 	antigravityauth "github.com/router-for-me/CLIProxyAPIHome/internal/auth/antigravity"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
@@ -74,6 +75,8 @@ var defaultAntigravityURLs = []string{
 }
 
 type Options struct {
+	PluginHost                                   *pluginhost.Host
+	RefreshQuotaGate                             func(context.Context) error
 	Owner                                        string
 	HomeID                                       string
 	GlobalProxyURL                               string
@@ -140,6 +143,9 @@ type Collector struct {
 func NewCollector(repo *cluster.Repository, options Options) *Collector {
 	if repo == nil {
 		return nil
+	}
+	if options.PluginHost != nil {
+		repo.SetQuotaPluginSupport(options.PluginHost.HasQuotaProviderContext)
 	}
 	if strings.TrimSpace(options.Owner) == "" {
 		hostname, _ := os.Hostname()
@@ -334,6 +340,11 @@ func (c *Collector) run(ctx context.Context) {
 }
 
 func (c *Collector) collect(ctx context.Context) {
+	if refresh := c.options.RefreshQuotaGate; refresh != nil {
+		if errRefresh := refresh(ctx); errRefresh != nil {
+			log.WithError(errRefresh).Warn("quota collector: refresh quota blocks failed")
+		}
+	}
 	auths, errAuths := c.repo.ListAuths(ctx)
 	if errAuths != nil {
 		log.WithError(errAuths).Warn("quota collector: list credentials failed")
@@ -360,7 +371,7 @@ func (c *Collector) TriggerCollection(ctx context.Context, credentialIDs map[str
 	accepted := make([]*coreauth.Auth, 0, len(auths))
 	c.onDemandMu.Lock()
 	for _, auth := range auths {
-		if !c.quotaProbeEligible(auth) {
+		if !c.quotaProbeEligible(ctx, auth) {
 			continue
 		}
 		if len(credentialIDs) > 0 {
@@ -403,7 +414,7 @@ func (c *Collector) Wait() {
 func (c *Collector) collectCredentials(ctx context.Context, auths []*coreauth.Auth, force bool) {
 	var wait sync.WaitGroup
 	for _, auth := range auths {
-		if !c.quotaProbeEligible(auth) {
+		if !c.quotaProbeEligible(ctx, auth) {
 			if force {
 				c.releaseOnDemandJob(auth)
 			}
@@ -477,6 +488,10 @@ func (c *Collector) collectCredential(ctx context.Context, auth *coreauth.Auth, 
 	}
 	auth = resolved
 	result, errProbe := c.probeCredential(ctx, auth)
+	c.completeProbe(ctx, auth, result, errProbe)
+}
+
+func (c *Collector) completeProbe(ctx context.Context, auth *coreauth.Auth, result probeResult, errProbe *probeError) {
 	if errProbe != nil {
 		c.failProbe(ctx, auth.ID, errProbe)
 		return
@@ -563,6 +578,12 @@ type probeResult struct {
 }
 
 func (c *Collector) probeCredential(ctx context.Context, auth *coreauth.Auth) (probeResult, *probeError) {
+	if !quotaProbeEligible(auth) {
+		probeCtx, cancel := context.WithTimeout(ctx, c.options.ProbeTimeout)
+		defer cancel()
+		resp, handled, errFetch := c.options.PluginHost.FetchQuota(probeCtx, pluginRequest(auth))
+		return pluginProbeResult(resp, handled && errFetch == nil, c.options.Now().UTC())
+	}
 	switch normalizedQuotaProvider(auth.Provider) {
 	case "codex":
 		return c.probeCodex(ctx, auth)
@@ -944,8 +965,8 @@ func (c *Collector) shouldSkipAntigravityTOSProbe(auth *coreauth.Auth) bool {
 	return coreauth.HasAntigravityTOSViolation(auth)
 }
 
-func (c *Collector) quotaProbeEligible(auth *coreauth.Auth) bool {
-	if !quotaProbeEligible(auth) {
+func (c *Collector) quotaProbeEligible(ctx context.Context, auth *coreauth.Auth) bool {
+	if !quotaAuthEnabled(auth) || (!quotaProbeEligible(auth) && !c.options.PluginHost.HasQuotaProviderContext(ctx, auth.Provider)) {
 		return false
 	}
 	if c.shouldSkipAntigravityTOSProbe(auth) {
@@ -954,8 +975,12 @@ func (c *Collector) quotaProbeEligible(auth *coreauth.Auth) bool {
 	return true
 }
 
+func quotaAuthEnabled(auth *coreauth.Auth) bool {
+	return auth != nil && strings.TrimSpace(auth.ID) != "" && !auth.Disabled && auth.Status != coreauth.StatusDisabled && !coreauth.RefreshBlocksDispatch(auth)
+}
+
 func quotaProbeEligible(auth *coreauth.Auth) bool {
-	if auth == nil || strings.TrimSpace(auth.ID) == "" || auth.Disabled || auth.Status == coreauth.StatusDisabled || coreauth.RefreshBlocksDispatch(auth) {
+	if !quotaAuthEnabled(auth) {
 		return false
 	}
 	if quotaProviderAPIKeyAuth(auth) {

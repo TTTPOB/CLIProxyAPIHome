@@ -2670,7 +2670,7 @@ Home 读取调度器使用的 Antigravity 共享暂停截止时间。截止时�
 
 ### POST `/routing/cooldown/reset`
 
-清除所选凭证在 Home 中的调度冷却，包括模型冷却。不会重置上游账号额度，也不会删除持久化额度快照。仅清理某个模型时，使用已有的 `DELETE /credentials/:credential_id/cooldown`。
+清除所选凭证在 Home 中的调度冷却，包括模型冷却。不会重置上游账号额度，也不会删除持久化额度快照。仅清理某个模型时，使用已有的 `DELETE /credentials/:credential_id/cooldown`。 全量解除还会取消额度快照造成的凭证暂停，并为已有快照安排复查。
 
 ```json
 { "auth_index": "credential-uuid" }
@@ -2716,6 +2716,8 @@ Home 先调用匹配插件。插件接管请求时，成功以 `200` 直接返�
 ```
 
 `accepted` 可以为 `0`；`running` 精确表示 `accepted > 0`，不是全局采集器运行状态。异步采集后通过 `/quota/credentials/:credential_id` 读取持久化快照。即使显式指定插件，该插件未接管时仍可回退到内置采集器。
+
+对没有内置采集器接管的启用凭证，Home 将实际 provider 所选插件的有效窗口按凭证 ID 存为 `active_probe`，使用同一套探测租约和失败退避。指定其他 provider 或非默认插件的试查不会改写凭证快照。`200` 表示插件调用成功；空窗口或已有其他探测持有租约时，不覆盖上次有效额度。
 
 插件同步响应示例：
 
@@ -2857,7 +2859,7 @@ Token 替换更严格：只要任意 header 或请求体包含 `$TOKEN$`，`auth
 
 执行 cooldown 始终限定到 credential 与 canonical model 的组合；Home 不会创建凭证级执行 cooldown。缺少 canonical model 的 CPA 执行结果不会进入 cooldown 状态机。有效策略优先采用凭证/provider 的显式 `disable-cooling`，没有覆盖时才继承全局值：`true` 会让受覆盖的请求错误及 429 结果保持可调度，并在 auth reload 时清除已有且受覆盖的请求错误和 quota cooldown；`false` 会显式启用冷却。启用冷却时，HTTP 429 优先采用权威的 Provider quota 重置提示（例如 Antigravity 与 Codex 的重置时间/延迟，最长支持 60 天上限），并以有上限的模型级指数退避作为最小兜底。HTTP 401 与 model-not-supported 的恢复逻辑不受影响。
 
-该操作是幂等的，只清除 quota-exceeded/HTTP 429 产生的 cooldown 状态，包括 quota 标记、retry deadline 和 backoff level。它不会启用人工 disabled 的凭证，不会清除模型级 401/403/404/5xx 状态，不会改变 refresh 调度、修改 provider quota snapshot，也不会消费 provider reset credit。
+该操作清除 quota-exceeded/HTTP 429 产生的冷却标记、重试期限和退避级别。省略 `model` 时还会解除额度快照导致的凭证暂停，并安排复查；指定模型不解除账号暂停。操作保留历史额度，不启用人工禁用的凭证，不清除模型级 401/403/404/5xx 状态，不改变令牌刷新调度，也不消费上游重置卡。
 
 示例：
 
@@ -3018,6 +3020,7 @@ collector 直接读取 DB 凭证，不接受 HMC 提交 URL。携带凭证的额
 | `account`、`project` | string/null | 已脱敏的账号和项目展示元数据；搜索使用同一展示值。 |
 | `credential_status` | string | `enabled`、`disabled`、`unavailable`、`cooldown` 或 `unknown`。 |
 | `quota_status` | string | `healthy`、`low`、`exhausted`、`unknown`、`error` 或 `unsupported`。 |
+| `quota_blocked` | boolean | 是否因已观测的账号额度耗尽而暂停派发。过期或查询失败不会解除暂停；所有导致暂停的窗口实测恢复或人工全量解除后为 `false`，此时历史 `quota_status` 仍可为 `exhausted`。 |
 | `freshness` | string | `fresh`、`stale` 或 `never`；当前时间达到 `expires_at` 后动态变为 `stale`，旧数据存在观测时间但缺少有效期时也视为 `stale`。 |
 | `collection_status` | string | `idle`、`collecting`、`success`、`partial`、`failed` 或 `unsupported`。 |
 | `source` | string/null | `response_header`、`active_probe`、`mixed` 或 `null`。 |
@@ -3164,7 +3167,9 @@ Claude 的套餐信息来自 `/api/oauth/profile`；资料请求失败或未识�
 
 Provider 未报告该能力或没有可靠观测时，`reset_credits` 为 `null`。该字段只在详情响应中提供，不包含在 `GET /quota/credentials` 列表项里。`available_count` 是 Provider 最近一次报告的当前可用次数，`observed_at` 是该次 reset-credit 观测时间，`credits` 是经过数量限制并按过期时间排序的当前可用 Codex rate-limit reset credit 列表。usage 汇总提供正数次数、但独立详情请求失败时，`available_count` 保持本次最新值，`credits` 为空且 `collection_status=partial`；旧数量和已过期详情不会继续表现为当前数据。credit 条目只暴露状态和时间元数据，不返回 Provider 的 reset-credit 标识。该 endpoint 只读，不会消费 reset credit。
 
-定时额度 collector 每 1 分钟扫描一次。只有 Home 在最近 30 分钟内收到过该凭证的 usage，且这批 usage 晚于上次主动探测已消费的活动水位时，才会主动探测该凭证；恰好 30 分钟未使用视为不活跃。Home 使用精确接收时间记录活动。claim lease 时只捕获具备资格的活动水位，不立即消费；只有成功或失败的探测结果完成入库后才消费该水位，因此其他 Home 可以接管已放弃且过期的 lease，探测期间收到的新 usage 也会继续保持待处理。新的 usage 不会绕过 snapshot freshness、`next_probe_at`、已有 DB lease 或额度 retry backoff，只会让凭证在其他调度条件到期后具备下一次定时探测资格。活动水位属于内部 runtime 状态，不通过这些 API 暴露。
+定时额度 collector 每 1 分钟扫描一次。对普通内置采集，只有 Home 在最近 30 分钟内收到过该凭证的 usage，且这批 usage 晚于上次主动探测已消费的活动水位时，才会主动探测该凭证；恰好 30 分钟未使用视为不活跃。Home 使用精确接收时间记录活动。claim lease 时只捕获具备资格的活动水位，不立即消费；只有成功或失败的探测结果完成入库后才消费该水位，因此其他 Home 可以接管已放弃且过期的 lease，探测期间收到的新 usage 也会继续保持待处理。新的 usage 不会绕过 snapshot freshness、`next_probe_at`、已有 DB lease 或额度 retry backoff，只会让凭证在其他调度条件到期后具备下一次定时探测资格。活动水位属于内部 runtime 状态，不通过这些 API 暴露。
+
+插件凭证无需近期 usage 即可首次采集和到期重采。额度暂停期间以及全量解除后等待复查的凭证也无需新 usage。租约、到期时间和失败退避仍有效。插件窗口 ID 为 `plugin:<组序号>:<窗口>`（从 0 起），缺失窗口不补零。单组且全部以时长命名的窗口按账号处理；多组或范围不明的窗口不暂停整张凭证。
 
 usage 活动归属于通过 `auth_index` 解析出的当前 DB 凭证，因此委托 executor 上报的 Provider 不会阻止定时采集；Provider 专用的被动观测仍要求上报 Provider 与凭证 Provider 一致。定时扫描发现已过期的 `collecting` lease 且没有可恢复的近期活动水位时，会清除 lease 并把采集状态恢复为 `idle`，不会再次请求上游。
 
@@ -3177,7 +3182,7 @@ usage 活动归属于通过 `auth_index` 解析出的当前 DB 凭证，因此�
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `credential_ids` | string array | 仅采集这些 credential ID。 |
-| `providers` | string array | 仅采集这些 provider：`claude`、`antigravity`、`codex`、`devin`、`kimi`、`xai`、`meta`；`grok` 作为 `xai` alias 接受，`muse` 作为 `meta` alias 接受。其他值返回 `400`。两个过滤条件按 AND 语义组合。 |
+| `providers` | string array | 接受当前已注册的额度插件 provider，以及内置 provider：`claude`、`antigravity`、`codex`、`devin`、`kimi`、`xai`、`meta`；`grok` 作为 `xai` alias 接受，`muse` 作为 `meta` alias 接受。其他值返回 `400`。两个过滤条件按 AND 语义组合。 |
 
 响应 `202`:
 
@@ -3188,7 +3193,7 @@ usage 活动归属于通过 `auth_index` 解析出的当前 DB 凭证，因此�
 }
 ```
 
-`accepted` 统计本次新进入队列的符合条件凭证数。disabled、collector 不支持，以及已在本地排队/执行的凭证会跳过；执行 cooldown 既不会触发也不会阻止额度采集。定时 collector 仍要求近期存在未消费的新 usage，并遵循 snapshot freshness、`next_probe_at`、额度 retry backoff 和 DB probe lease，因此冷却后没有新请求的凭证不会持续定期采集。任务取得并发槽后会强制申请 DB probe lease：已有未过期 lease 仍优先，但定时 collector 的活动与调度门控不会阻止这次人工请求。采集只更新额度快照，不会清除执行 cooldown。采集在后台运行；完成后通过 `GET /quota/credentials` 读取更新快照。运行时未接入 quota collector 时，该路由返回 `404`（`QUOTA_RECOLLECT_UNSUPPORTED`），且 `capabilities.quota_recollect` 为 `false`。
+`accepted` 统计本次新进入队列的符合条件凭证数。disabled、collector 不支持，以及已在本地排队/执行的凭证会跳过；执行 cooldown 既不会触发也不会阻止额度采集。任务取得并发槽后会强制申请 DB probe lease：已有未过期 lease 仍优先，但定时 collector 的活动与调度门控不会阻止这次人工请求。采集可能改变快照暂停状态，不会清除执行 cooldown。采集在后台运行；完成后通过 `GET /quota/credentials` 读取更新快照。运行时未接入 quota collector 时，该路由返回 `404`（`QUOTA_RECOLLECT_UNSUPPORTED`），且 `capabilities.quota_recollect` 为 `false`。
 
 
 额度端点校验错误格式：

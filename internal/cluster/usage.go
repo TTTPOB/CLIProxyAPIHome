@@ -410,7 +410,7 @@ func (r *Repository) AppendUsageWithRuntimeOutcome(ctx context.Context, payload 
 		return nil, false, errTransaction
 	}
 	if inserted {
-		if errQuota := upsertQuotaFromUsageRecord(ctx, db, record, metadata); errQuota != nil {
+		if errQuota := r.upsertQuotaFromUsageRecord(ctx, db, record, metadata); errQuota != nil {
 			log.WithError(errQuota).Warn("usage quota observation ignored")
 		}
 	}

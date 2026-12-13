@@ -64,6 +64,9 @@ func QuotaSnapshotVersion(provider string) int {
 }
 
 type QuotaSnapshotRecord struct {
+	QuotaBlockedBy      string     `gorm:"column:quota_blocked_by"`
+	QuotaBlocked        bool       `gorm:"column:quota_blocked;not null;default:false"`
+	QuotaClearedAt      *time.Time `gorm:"column:quota_cleared_at"`
 	CredentialID        string     `gorm:"column:credential_id;primaryKey;size:128"`
 	QuotaStatus         string     `gorm:"column:quota_status;not null;size:32;index"`
 	CollectionStatus    string     `gorm:"column:collection_status;not null;size:32;index"`
@@ -195,6 +198,7 @@ type QuotaResetCredits struct {
 }
 
 type QuotaCredentialSnapshot struct {
+	QuotaBlocked       bool                  `json:"quota_blocked"`
 	CredentialID       string                `json:"credential_id"`
 	AuthIndex          *string               `json:"auth_index"`
 	Provider           string                `json:"provider"`
@@ -305,12 +309,30 @@ type QuotaListResult struct {
 	Facets        QuotaFacets
 }
 
+// SetQuotaSnapshotObserver installs the post-commit hook before workers start.
+func (r *Repository) SetQuotaSnapshotObserver(observer func(context.Context, QuotaSnapshotWrite)) {
+	r.quotaSnapshotObserver = observer
+}
+
+// SetQuotaPluginSupport connects reads and claims to the current plugin registry.
+func (r *Repository) SetQuotaPluginSupport(supported func(context.Context, string) bool) {
+	r.quotaPluginSupported = supported
+}
+
+func (r *Repository) hasQuotaPlugin(ctx context.Context, provider string) bool {
+	return r.quotaPluginSupported != nil && r.quotaPluginSupported(ctx, strings.TrimSpace(provider))
+}
+
 func (r *Repository) UpsertQuotaSnapshot(ctx context.Context, input QuotaSnapshotWrite) (bool, error) {
 	db, errDB := r.database()
 	if errDB != nil {
 		return false, errDB
 	}
-	return upsertQuotaSnapshotDB(ctx, db, input)
+	updated, errSave := upsertQuotaSnapshotDB(ctx, db, input)
+	if updated && errSave == nil && r.quotaSnapshotObserver != nil {
+		r.quotaSnapshotObserver(ctx, input)
+	}
+	return updated, errSave
 }
 
 func upsertQuotaSnapshotDB(ctx context.Context, db *gorm.DB, input QuotaSnapshotWrite) (bool, error) {
@@ -392,6 +414,7 @@ func upsertQuotaSnapshotDB(ctx context.Context, db *gorm.DB, input QuotaSnapshot
 				record.ProbeLeaseExpiresAt = quotaUTC(existing.ProbeLeaseExpiresAt)
 			}
 		}
+		ApplyQuotaBlock(&record, existing, input)
 		accepted, errSave := createQuotaSnapshotRecord(tx, &record, input)
 		if errSave != nil {
 			return errSave
@@ -706,6 +729,7 @@ func (r *Repository) claimQuotaProbe(ctx context.Context, credentialID string, o
 	}
 	claimed := false
 	errTransaction := db.WithContext(contextOrBackground(ctx)).Transaction(func(tx *gorm.DB) error {
+		pluginProbe := false
 		targetCollectorVersion := quotaSnapshotSchemaVersion
 		var authRecord AuthRecord
 		identityKey := ""
@@ -723,7 +747,9 @@ func (r *Repository) claimQuotaProbe(ctx context.Context, credentialID string, o
 			}
 			provider := normalizeQuotaProviderID(authRecord.Provider)
 			credentialType := quotaCredentialType(auth)
-			if !quotaCredentialCollectorPlanned(provider, credentialType) || authRecord.Disabled || authRecord.Status == coreauth.StatusDisabled || coreauth.RefreshBlocksDispatch(auth) {
+			builtin := quotaCredentialCollectorPlanned(provider, credentialType)
+			pluginProbe = !builtin && r.hasQuotaPlugin(ctx, auth.Provider)
+			if (!builtin && !pluginProbe) || authRecord.Disabled || authRecord.Status == coreauth.StatusDisabled || coreauth.RefreshBlocksDispatch(auth) {
 				return nil
 			}
 			targetCollectorVersion = QuotaSnapshotVersion(provider)
@@ -746,7 +772,10 @@ func (r *Repository) claimQuotaProbe(ctx context.Context, credentialID string, o
 				(record.LastActiveProbeAt == nil || record.ProbeActivityAt.After(record.LastActiveProbeAt.UTC()))
 		}
 		var claimActivityAt *time.Time
-		if requireEligible && !force {
+		// A blocked credential cannot generate fresh usage. Plugins also need an
+		// initial sample and scheduled retries without an open management page.
+		cleared := record.QuotaClearedAt != nil && (record.LastSuccessAt == nil || !record.LastSuccessAt.After(*record.QuotaClearedAt))
+		if requireEligible && !force && !pluginProbe && !record.QuotaBlocked && !cleared {
 			activityAfter := now.Add(-quotaProbeActivityWindow)
 			if errFind == nil && record.LastActiveProbeAt != nil && record.LastActiveProbeAt.After(activityAfter) {
 				activityAfter = record.LastActiveProbeAt.UTC()
@@ -990,7 +1019,7 @@ func (r *Repository) GetQuotaCredential(ctx context.Context, credentialID string
 	for _, windowRecord := range windowRecords {
 		windows = append(windows, quotaWindowDTO(windowRecord))
 	}
-	item := quotaCredentialFromAuth(record, auth, snapshot, windows, now)
+	item := r.quotaCredentialFromAuth(ctx, record, auth, snapshot, windows, now)
 	return &item, nil
 }
 
@@ -1046,7 +1075,7 @@ func (r *Repository) loadQuotaCredentials(ctx context.Context, now time.Time, id
 		if errAuth != nil {
 			return nil, errAuth
 		}
-		item := quotaCredentialFromAuth(authRecords[index], auth, snapshotByCredential[authRecords[index].UUID], windowsByCredential[authRecords[index].UUID], now)
+		item := r.quotaCredentialFromAuth(ctx, authRecords[index], auth, snapshotByCredential[authRecords[index].UUID], windowsByCredential[authRecords[index].UUID], now)
 		items = append(items, item)
 	}
 	return items, nil
@@ -1066,7 +1095,7 @@ func quotaAuthFromRecord(record *AuthRecord) (*coreauth.Auth, error) {
 	return auth, nil
 }
 
-func quotaCredentialFromAuth(record AuthRecord, auth *coreauth.Auth, snapshot QuotaSnapshotRecord, windows []QuotaWindow, now time.Time) QuotaCredentialSnapshot {
+func (r *Repository) quotaCredentialFromAuth(ctx context.Context, record AuthRecord, auth *coreauth.Auth, snapshot QuotaSnapshotRecord, windows []QuotaWindow, now time.Time) QuotaCredentialSnapshot {
 	credentialID := strings.TrimSpace(record.UUID)
 	authIndex := quotaOptionalString(firstNonEmptyQuotaString(record.Index, record.UUID))
 	provider := normalizeQuotaProviderID(record.Provider)
@@ -1094,6 +1123,7 @@ func quotaCredentialFromAuth(record AuthRecord, auth *coreauth.Auth, snapshot Qu
 		Account:          quotaOptionalString(quotaMaskAccount(firstQuotaMetadataString(quotaAuthMetadata(auth), "email", "account", "username"))),
 		Project:          quotaOptionalString(quotaMaskIdentifier(firstQuotaMetadataString(quotaAuthMetadata(auth), "project_id", "project", "organization_id", "organization"))),
 		CredentialStatus: quotaCredentialStatus(record, now),
+		QuotaBlocked:     snapshot.QuotaBlocked,
 		QuotaStatus:      "unknown",
 		Freshness:        "never",
 		CollectionStatus: "idle",
@@ -1101,7 +1131,7 @@ func quotaCredentialFromAuth(record AuthRecord, auth *coreauth.Auth, snapshot Qu
 		Windows:          []QuotaWindow{},
 	}
 	if strings.TrimSpace(snapshot.CredentialID) == "" {
-		if !quotaCredentialCollectorPlanned(provider, credentialType) {
+		if !quotaCredentialCollectorPlanned(provider, credentialType) && !r.hasQuotaPlugin(ctx, auth.Provider) {
 			item.QuotaStatus = "unsupported"
 			item.CollectionStatus = "unsupported"
 		}

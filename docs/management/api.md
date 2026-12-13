@@ -2680,7 +2680,7 @@ Home reads the shared Antigravity pause deadline used during dispatch. A future 
 
 ### POST `/routing/cooldown/reset`
 
-Clears Home's routing cooldown for the selected credential, including its model cooldowns. It does not reset upstream account quota or delete stored quota snapshots. For a single model, use the existing `DELETE /credentials/:credential_id/cooldown` route.
+Clears Home's routing cooldown for the selected credential, including its model cooldowns. It does not reset upstream account quota or delete stored quota snapshots. For a single model, use the existing `DELETE /credentials/:credential_id/cooldown` route. A full reset also releases a snapshot-based dispatch block and schedules an immediate recheck of the existing snapshot.
 
 ```json
 { "auth_index": "credential-uuid" }
@@ -2726,6 +2726,7 @@ Home first tries the matching plugin. A handled plugin fetch returns `200` with 
 ```
 
 `accepted` can be `0`; `running` is exactly `accepted > 0`, not a global collector-status probe. Poll `/quota/credentials/:credential_id` for the persisted snapshot after an asynchronous collection. An explicit plugin selection does not suppress this built-in fallback if the plugin leaves the request unhandled.
+For enabled credentials without a built-in collector, Home saves valid windows from the actual provider's selected plugin as `active_probe` under the credential ID, using the normal probe lease and retry policy. Overrides targeting another provider or plugin do not update this snapshot. A `200` confirms the plugin call, not a write: an empty result or an existing probe lease leaves the last usable values intact.
 
 Synchronous plugin response example:
 
@@ -2867,7 +2868,7 @@ Clears Home-owned execution quota cooldown state for one credential. Without a q
 
 Execution cooldowns are always scoped to a credential and canonical model pair; Home never creates a credential-wide execution cooldown. CPA execution results without a canonical model are ignored by the cooldown state machine. The effective policy first uses an explicit credential/provider `disable-cooling` value and otherwise inherits the global value: `true` keeps covered request failures and 429 results dispatchable and clears existing covered request-error and quota cooldowns during auth reload, while `false` explicitly enables cooling. While cooling is enabled, HTTP 429 results use authoritative provider quota reset hints (such as Antigravity and Codex reset deadlines up to a 60-day maximum horizon) with the capped model-level exponential backoff ladder as the minimum floor. HTTP 401 and model-not-supported recovery remain unchanged.
 
-This operation is idempotent. It only clears cooldown state created by quota-exceeded/HTTP 429 results: quota flags, retry deadline, and backoff level. It does not enable a manually disabled credential, clear model-level 401/403/404/5xx state, change refresh scheduling, modify provider quota snapshots, or consume provider reset credits.
+This clears execution quota flags, retry deadlines and backoff levels. Omitting `model` also releases a snapshot-based credential block and schedules a recheck. A model-specific reset never releases an account block. Neither operation discards historical quota, enables a manually disabled credential, clears model-level 401/403/404/5xx state, changes token refresh scheduling, or consumes upstream reset credits.
 
 Examples:
 
@@ -3031,6 +3032,7 @@ Credential fields:
 | `account`, `project` | string/null | Masked display account/project metadata when present. Search uses these displayed values. |
 | `credential_status` | string | `enabled`, `disabled`, `unavailable`, `cooldown`, or `unknown`. |
 | `quota_status` | string | `healthy`, `low`, `exhausted`, `unknown`, `error`, or `unsupported`. |
+| `quota_blocked` | boolean | Dispatch is paused for observed account exhaustion. Staleness and failures do not release it. Recovery of every blocking window or a manual full reset releases it; historical `quota_status` may still be `exhausted`. |
 | `freshness` | string | `fresh`, `stale`, or `never`. `stale` is computed when current time reaches `expires_at`; a legacy observation without an expiry is also stale. |
 | `collection_status` | string | `idle`, `collecting`, `success`, `partial`, `failed`, or `unsupported`. |
 | `source` | string/null | `response_header`, `active_probe`, `mixed`, or `null`. |
@@ -3175,7 +3177,9 @@ Returns the same credential core object, every current window in stable order, o
 
 `reset_credits` is `null` when the provider does not report this capability or no reliable observation is available. It is detail-only and is not included in `GET /quota/credentials` list items. `available_count` is the latest provider-reported number of currently available credits, `observed_at` is the time of that reset-credit observation, and `credits` contains the bounded, expiry-sorted list of currently available Codex rate-limit reset credits. When the usage summary supplies a positive count but the independent detail request fails, `available_count` remains current while `credits` is empty and `collection_status=partial`; older quantities and expired detail rows are not presented as current. Credit entries expose only status and timing metadata; provider reset-credit identifiers are not returned. This endpoint is read-only and does not consume a credit.
 
-The scheduled quota collector scans once per minute. A credential is probed only when Home received usage for it during the previous 30 minutes and that usage is newer than the activity consumed by its last active probe. Exactly 30 minutes without usage is considered inactive. Home records activity at its exact receive time. A lease claim captures but does not consume the eligible activity watermark; the watermark is consumed only when a successful or failed probe result is persisted, so another Home can reclaim an abandoned expired lease while usage received during the probe remains pending. New usage does not bypass snapshot freshness, `next_probe_at`, an active DB lease, or quota retry backoff; it only makes the credential eligible for the next otherwise-due scheduled probe. Activity watermarks are internal runtime state and are not exposed by these APIs.
+The scheduled quota collector scans once per minute. An ordinary built-in credential is probed only when Home received usage for it during the previous 30 minutes and that usage is newer than the activity consumed by its last active probe. Exactly 30 minutes without usage is considered inactive. Home records activity at its exact receive time. A lease claim captures but does not consume the eligible activity watermark; the watermark is consumed only when a successful or failed probe result is persisted, so another Home can reclaim an abandoned expired lease while usage received during the probe remains pending. New usage does not bypass snapshot freshness, `next_probe_at`, an active DB lease, or quota retry backoff; it only makes the credential eligible for the next otherwise-due scheduled probe. Activity watermarks are internal runtime state and are not exposed by these APIs.
+
+Plugin-backed credentials need no recent usage for initial or due probes. Blocked credentials and credentials awaiting a recheck after a full reset also bypass the usage requirement. Leases, due times and retry backoff still apply. Plugin window IDs use `plugin:<zero-based group>:<window>`. Missing windows are never synthesized as zero. Only a single group of duration-named windows is treated as account-wide; multiple groups or ambiguous scopes cannot block a credential.
 
 Usage activity is attributed to the active DB credential resolved from `auth_index`, so a delegated executor's reported provider does not suppress scheduled collection; provider-specific passive observations still require the reported provider to match the credential provider. When a scheduled scan finds an expired `collecting` lease without a recoverable recent-activity watermark, it clears the lease and returns the collection to `idle` without issuing another upstream request.
 
@@ -3188,7 +3192,7 @@ Request body (all fields optional; an empty body collects every eligible credent
 | Field | Type | Description |
 | --- | --- | --- |
 | `credential_ids` | string array | Only these credential IDs are collected. |
-| `providers` | string array | Only these providers are collected: `claude`, `antigravity`, `codex`, `kimi`, `xai`, `meta`; `grok` is accepted as an alias for `xai`, and `muse` is accepted as an alias for `meta`. Other values return `400`. Both filters combine with AND semantics. |
+| `providers` | string array | Accepts registered quota plugin providers and built-ins: `claude`, `antigravity`, `codex`, `devin`, `kimi`, `xai`, `meta`; `grok` is accepted as an alias for `xai`, and `muse` is accepted as an alias for `meta`. Other values return `400`. Both filters combine with AND semantics. |
 
 Response `202`:
 
@@ -3199,7 +3203,7 @@ Response `202`:
 }
 ```
 
-`accepted` counts eligible credentials newly queued by this request. Disabled, collector-unsupported, and already queued/running local credentials are skipped; an execution cooldown neither triggers nor blocks quota collection. The scheduled collector still requires recent unconsumed usage and honors snapshot freshness, `next_probe_at`, quota retry backoff, and the DB probe lease, so a cooling credential with no new requests is not probed continuously. When a queued job reaches a concurrency slot it force-claims the DB probe lease: an active lease is still respected, but the scheduled collector's activity and scheduling gates do not suppress the requested attempt. Collection only updates the quota snapshot and does not clear the execution cooldown. The collection round runs in the background; read updated snapshots through `GET /quota/credentials` after it finishes. When the runtime has no quota collector wired, the route returns `404` with `QUOTA_RECOLLECT_UNSUPPORTED` and `capabilities.quota_recollect` is `false`.
+`accepted` counts eligible credentials newly queued by this request. Disabled, collector-unsupported, and already queued/running local credentials are skipped; an execution cooldown neither triggers nor blocks quota collection. When a queued job reaches a concurrency slot it force-claims the DB probe lease: an active lease is still respected, but the scheduled collector's activity and scheduling gates do not suppress the requested attempt. Collection may change a snapshot-based block but does not clear the execution cooldown. The collection round runs in the background; read updated snapshots through `GET /quota/credentials` after it finishes. When the runtime has no quota collector wired, the route returns `404` with `QUOTA_RECOLLECT_UNSUPPORTED` and `capabilities.quota_recollect` is `false`.
 
 
 Quota endpoint validation errors use:

@@ -122,7 +122,7 @@ func quotaResponseHeaderRequestID(headers gjson.Result) string {
 	return ""
 }
 
-func upsertQuotaFromUsageRecord(ctx context.Context, db *gorm.DB, usage *UsageRecord, metadata UsageRuntimeMetadata) error {
+func (r *Repository) upsertQuotaFromUsageRecord(ctx context.Context, db *gorm.DB, usage *UsageRecord, metadata UsageRuntimeMetadata) error {
 	if db == nil || usage == nil || strings.TrimSpace(usage.QuotaCredentialID) == "" || usage.QuotaIdentityVersion <= 0 || strings.TrimSpace(usage.QuotaIdentityKey) == "" {
 		return nil
 	}
@@ -131,7 +131,8 @@ func upsertQuotaFromUsageRecord(ctx context.Context, db *gorm.DB, usage *UsageRe
 		return nil
 	}
 	reportedProvider := normalizeQuotaProviderID(usage.Provider)
-	return db.WithContext(contextOrBackground(ctx)).Transaction(func(tx *gorm.DB) error {
+	updated := false
+	errTransaction := db.WithContext(contextOrBackground(ctx)).Transaction(func(tx *gorm.DB) error {
 		var record AuthRecord
 		query := tx.Where("uuid = ?", usage.QuotaCredentialID)
 		if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
@@ -167,9 +168,14 @@ func upsertQuotaFromUsageRecord(ctx context.Context, db *gorm.DB, usage *UsageRe
 			return nil
 		}
 		input.CredentialID = record.UUID
-		_, errUpsert := upsertQuotaSnapshotDB(ctx, tx, input)
+		var errUpsert error
+		updated, errUpsert = upsertQuotaSnapshotDB(ctx, tx, input)
 		return errUpsert
 	})
+	if updated && errTransaction == nil && r.quotaSnapshotObserver != nil {
+		r.quotaSnapshotObserver(ctx, input)
+	}
+	return errTransaction
 }
 
 func resolveQuotaUsageCredential(ctx context.Context, tx *gorm.DB, authIndex string, reportedAuthType string) (AuthRecord, string, bool, error) {
