@@ -3297,6 +3297,10 @@ Key `UsageRecordSummary` fields:
 
 Returns a usage overview with the applied range, short-window live snapshot, totals, trends, default top groups, and activity buckets.
 
+When clocks move back one hour, the two occurrences of a local minute or hour have distinct UTC bucket starts. Each request belongs to one bucket.
+
+Credential counts and rankings match nonempty `auth_index` values against non-deleted credentials by UUID, then index, then ID. If multiple credentials share a legacy alias, the first UUID in ascending order wins. Missing identifiers do not match credentials with empty aliases.
+
 Query parameters in addition to aggregate range parameters:
 
 | Query | Type | Default | Description |
