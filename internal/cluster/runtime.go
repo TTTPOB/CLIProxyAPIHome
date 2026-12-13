@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/home"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/node"
@@ -775,18 +776,18 @@ func authIndexFromRecord(record *AuthRecord, auth *coreauth.Auth) AuthIndex {
 		item.Unavailable = auth.Unavailable
 		item.ProxyURL = strings.TrimSpace(auth.ProxyURL)
 		item.RefreshBlocked = coreauth.RefreshBlocksDispatch(auth)
+		view := sdk.Auth{Provider: auth.Provider, Attributes: auth.Attributes, Metadata: auth.Metadata, NextRefreshAfter: auth.NextRefreshAfter}
+		auth.Renewal.Restore(&view)
+		item.NextRefreshAfter = view.NextRefreshAfter
+		item.SessionExpiry = view.SessionTokenExpiry()
 		item.NextRetryAfter = auth.NextRetryAfter
+		item.CredentialCooldowns = auth.CredentialCooldowns
+		item.CredentialObservedAt = auth.CredentialObservedAt
+		item.DevinQuotaObservedAt = auth.DevinQuotaObservedAt
+		item.QuotaResetAt = auth.QuotaResetAt
 		item.Quota = auth.Quota
 		item.ModelStates = auth.ModelStates
 		item.Attributes = cloneStringMap(auth.Attributes)
-		if kind := auth.AuthKind(); kind != "" {
-			if item.Attributes == nil {
-				item.Attributes = make(map[string]string, 1)
-			}
-			if strings.TrimSpace(item.Attributes["auth_kind"]) == "" {
-				item.Attributes["auth_kind"] = kind
-			}
-		}
 		item.ModelMetadata = modelMetadataFromAuth(auth)
 		item.DisableCooling = disableCooling
 		if item.Version == 0 {
@@ -831,7 +832,13 @@ func authFromIndex(item AuthIndex) *coreauth.Auth {
 		ProxyURL:              item.ProxyURL,
 		RuntimeProjection:     true,
 		RuntimeRefreshBlocked: item.RefreshBlocked,
+		RuntimeSessionExpiry:  item.SessionExpiry,
+		NextRefreshAfter:      item.NextRefreshAfter,
 		NextRetryAfter:        item.NextRetryAfter,
+		CredentialCooldowns:   item.CredentialCooldowns,
+		CredentialObservedAt:  item.CredentialObservedAt,
+		DevinQuotaObservedAt:  item.DevinQuotaObservedAt,
+		QuotaResetAt:          item.QuotaResetAt,
 		Quota:                 item.Quota,
 		ModelStates:           cloneModelStateMap(item.ModelStates),
 		Attributes:            attrs,
@@ -849,6 +856,13 @@ func modelMetadataFromAuth(auth *coreauth.Auth) map[string]any {
 		return nil
 	}
 	metadata := make(map[string]any, 4)
+	// Keep inferred kinds available without changing the attributes that
+	// model probes compare with the full credential.
+	if strings.TrimSpace(auth.Attributes[sdk.AttributeAuthKind]) == "" {
+		if kind := auth.AuthKind(); kind != "" {
+			metadata[sdk.AttributeAuthKind] = kind
+		}
+	}
 	if raw, ok := auth.Metadata[homeConfigModelsMetadataKey]; ok && raw != nil {
 		metadata[homeConfigModelsMetadataKey] = raw
 	}
@@ -886,6 +900,9 @@ func modelMetadataFromAuth(auth *coreauth.Auth) map[string]any {
 		metadata["request_scoped_errors"] = cloneMetadataValue(rules)
 	} else if rules, exists := auth.Metadata["request-scoped-errors"]; exists && rules != nil {
 		metadata["request_scoped_errors"] = cloneMetadataValue(rules)
+	}
+	if sdk.AuthWebsocketsEnabled(&sdk.Auth{Attributes: auth.Attributes, Metadata: auth.Metadata}) {
+		metadata["websockets"] = true
 	}
 	if weight, exists := auth.Metadata["weight"]; exists {
 		metadata["weight"] = weight
