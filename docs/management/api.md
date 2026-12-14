@@ -237,6 +237,7 @@ The following v8 routes are derived from `internal/managementhttp/routes_v8.go` 
 | `GET` | `/routing/model-definitions/:channel` |
 | `GET` | `/server/latest-version` |
 | `GET` | `/topology` |
+| `GET` | `/usage/account-trends` |
 | `GET` | `/usage/aggregates` |
 | `GET` | `/usage/export` |
 | `GET` | `/usage/health/credentials` |
@@ -2963,6 +2964,7 @@ Response fields:
 | `capabilities.quota_snapshot_details` | boolean | Whether `GET /quota/credentials/:credential_id` is available. |
 | `capabilities.quota_recollect` | boolean | Whether `POST /quota/collect` on-demand collection is available. |
 | `capabilities.usage_overview` | boolean | Whether `GET /usage/overview` is available. |
+| `capabilities.usage_account_trends` | boolean | Whether `GET /usage/account-trends` is available. |
 | `capabilities.usage_records` | boolean | Whether `GET /usage/records` is available. |
 | `capabilities.usage_record_details` | boolean | Whether `GET /usage/records/:id` is available. |
 | `capabilities.usage_aggregates` | boolean | Whether `GET /usage/aggregates` is available. |
@@ -3321,6 +3323,30 @@ Top-level response fields:
 | `model_efficiency` | array | Model efficiency list sorted by total tokens. |
 | `top` | object | `users`, `client_keys`, `credentials`, `providers`, `models`, `endpoints`, and `errors`. |
 | `activity` | array | Health activity series aligned one-for-one with the contiguous trend buckets. `status` is `empty` for zero requests, `healthy` below 5% errors, `degraded` from 5% to below 50% errors, and `unavailable` from 50% errors. |
+
+### GET `/usage/account-trends`
+
+Returns non-empty usage cells grouped by time bucket, upstream credential, user, client API key, and model. This is a separate administrator endpoint; it does not change `/usage/overview`.
+
+| Query | Default | Description |
+| --- | --- | --- |
+| `from`, `to` | required | RFC3339 timestamps. Includes `from`, excludes `to`, and requires `from < to`. |
+| `timezone` | `UTC` | IANA timezone such as `Asia/Shanghai`. Buckets align to local clock or calendar boundaries; weeks start on Monday. |
+| `interval` | `auto` | `minute`, `hour`, `day`, `week`, or `auto`. Auto uses `hour` for ranges of up to 48 hours and `day` for longer ranges, switching to `week` if daily buckets exceed the limit. |
+
+The response includes `from` and `to` in UTC, the applied `interval` and `timezone`, a contiguous `buckets` array of UTC RFC3339 bucket starts (including empty buckets), and `cells`. `cells` is empty if no requests match. `bucket` in each cell is a zero-based index into `buckets`.
+
+| Cell field | Description |
+| --- | --- |
+| `bucket` | Index into `buckets`. |
+| `credential_id`, `credential_label` | Resolved upstream credential ID (the same ID used by `/quota/credentials`) and a safe display label. A soft-deleted credential is attributed only when the request records its canonical UUID; legacy aliases match active credentials only. Unresolved credentials are included with empty fields. Raw aliases and email addresses are not returned. |
+| `user_id`, `username` | Billing charge user ID, falling back to the client key's current user ID. An unassigned identity is `0` with an empty name. |
+| `api_key_id`, `key_label` | Billing charge key ID, falling back to the matched client key's ID. The label prefers the key's safe display name. An unmatched identity is `0` with an empty label. API key values are not returned. |
+| `model` | Model name, or an empty string if unavailable. |
+| `requests`, `tokens` | Count of persisted requests (including failures) and sum of accounted tokens, matching `/usage/overview`’s `token_breakdown.total_tokens`. Uses `accounting_total_tokens` for v2 rows and the same legacy token fallback as Overview. |
+| `amount`, `priced_requests` | Sum of recorded priced charges in credits and count of priced requests. A zero charge marked `unpriced_model`, `pricing_expr_error`, or the legacy `default:zero` rule does not count; a `zero_price` result counts as a real zero. `amount` is `null` if no requests were priced. If `priced_requests < requests`, the amount covers only the priced subset. |
+
+Requests that need more than 10,000 buckets return `400 invalid_interval_range`. Requests producing more than 50,000 cells return `400 usage_account_trends_too_many_cells`. Neither limit truncates a response; request a shorter time range or coarser interval instead.
 
 ### GET `/usage/records`
 

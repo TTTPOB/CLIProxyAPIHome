@@ -39,6 +39,7 @@ func (h *Handler) GetCapabilities(c *gin.Context) {
 			"quota_recollect":                      h.quotaRecollect != nil,
 			"usage":                                true,
 			"usage_overview":                       true,
+			"usage_account_trends":                 true,
 			"usage_records":                        true,
 			"usage_record_details":                 true,
 			"usage_aggregates":                     true,

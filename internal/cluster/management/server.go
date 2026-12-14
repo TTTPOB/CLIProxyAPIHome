@@ -90,7 +90,7 @@ func (h *Handler) requestContext(c *gin.Context) (context.Context, context.Cance
 }
 
 // acquireHeavyStatisticsSlot shares the existing request budget between queueing and execution.
-// Only the three v8 statistics handlers call this gate; legacy routes keep their behavior.
+// Legacy routes keep their behavior.
 func (h *Handler) acquireHeavyStatisticsSlot(ctx context.Context, c *gin.Context) (func(), error) {
 	if !strings.HasPrefix(c.Request.URL.Path, "/v8/management/") {
 		return func() {}, nil

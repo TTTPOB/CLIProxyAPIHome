@@ -237,6 +237,7 @@ DB-backed handler 通常同时返回机器可读 `error` 和可读 `message`：
 | `GET` | `/routing/model-definitions/:channel` |
 | `GET` | `/server/latest-version` |
 | `GET` | `/topology` |
+| `GET` | `/usage/account-trends` |
 | `GET` | `/usage/aggregates` |
 | `GET` | `/usage/export` |
 | `GET` | `/usage/health/credentials` |
@@ -2954,6 +2955,7 @@ Home 管理的 CPA 使用数据库支持的 observation 配置。`credentials.in
 | `capabilities.quota_snapshot_details` | boolean | 是否支持 `GET /quota/credentials/:credential_id`。 |
 | `capabilities.quota_recollect` | boolean | 是否支持 `POST /quota/collect` 按需额度采集。 |
 | `capabilities.usage_overview` | boolean | 是否支持 `GET /usage/overview`。 |
+| `capabilities.usage_account_trends` | boolean | 是否支持 `GET /usage/account-trends`。 |
 | `capabilities.usage_records` | boolean | 是否支持 `GET /usage/records`。 |
 | `capabilities.usage_record_details` | boolean | 是否支持 `GET /usage/records/:id`。 |
 | `capabilities.usage_aggregates` | boolean | 是否支持 `GET /usage/aggregates`。 |
@@ -3311,6 +3313,30 @@ Query 参数除汇总范围参数外还支持：
 | `model_efficiency` | array | 按总 token 排序的模型效率列表。 |
 | `top` | object | `users`、`client_keys`、`credentials`、`providers`、`models`、`endpoints` 和 `errors`。 |
 | `activity` | array | 与连续趋势桶一一对齐的健康活动序列。请求数为零时 `status` 为 `empty`；错误率低于 5% 为 `healthy`；5%（含）至 50%（不含）为 `degraded`；达到 50% 为 `unavailable`。 |
+
+### GET `/usage/account-trends`
+
+按时间桶、上游凭据、用户、客户端 API Key 和模型返回有请求的用量组合。此接口仅供管理员使用，不改变 `/usage/overview`。
+
+| Query | 默认值 | 说明 |
+| --- | --- | --- |
+| `from`、`to` | 必填 | RFC3339 时间戳，包含 `from`、排除 `to`，且必须满足 `from < to`。 |
+| `timezone` | `UTC` | IANA 时区，例如 `Asia/Shanghai`。时间桶按当地时钟或日历边界对齐，每周从周一开始。 |
+| `interval` | `auto` | 支持 `minute`、`hour`、`day`、`week` 或 `auto`。自动模式下，最多 48 小时用 `hour`，更长用 `day`，天桶数量超限时改用 `week`。 |
+
+响应包含 UTC 格式的 `from`、`to`，实际使用的 `interval` 和 `timezone`，连续的 UTC RFC3339 桶起点数组 `buckets`（包含没有请求的桶），以及 `cells`。无匹配请求时 `cells` 为空数组。每个 cell 的 `bucket` 是从 0 开始的 `buckets` 索引。
+
+| Cell 字段 | 说明 |
+| --- | --- |
+| `bucket` | `buckets` 索引。 |
+| `credential_id`、`credential_label` | 解析后的上游凭据 ID（与 `/quota/credentials` 一致）及安全显示名。已软删凭据仅在请求记录明确包含其规范 UUID 时保留归属，历史别名只匹配当前有效凭据。未解析的凭据仍计入统计，两个字段均为空；不返回原始别名或邮箱。 |
+| `user_id`、`username` | 优先使用账单记录的用户 ID，缺失时使用客户端 Key 当前绑定的用户。无归属时 ID 为 `0`、名称为空。 |
+| `api_key_id`、`key_label` | 优先使用账单记录的 Key ID，缺失时使用匹配的客户端 Key ID。名称优先采用 Key 的安全显示名；无法匹配时 ID 为 `0`、名称为空。不返回 API Key 值。 |
+| `model` | 模型名，缺失时为空。 |
+| `requests`、`tokens` | 持久化的请求数（含失败）和计量 Token 之和，与 `/usage/overview` 中的 `token_breakdown.total_tokens` 一致。v2 记录按 `accounting_total_tokens`，旧记录采用与总览相同的回退口径。 |
+| `amount`、`priced_requests` | 已计价账单的金额合计（credits）和已计价的请求数。标记为 `unpriced_model`、`pricing_expr_error` 或旧版 `default:zero` 规则且金额为 0 的账单不计入；`zero_price` 表示已计价且费用为 0。没有已计价请求时 `amount` 为 `null`；`priced_requests < requests` 时，该金额只覆盖其中已计价的请求。 |
+
+超过 10,000 个时间桶时返回 `400 invalid_interval_range`，超过 50,000 个 cell 时返回 `400 usage_account_trends_too_many_cells`。两种情况均不截断结果；请缩小时间范围或使用更粗的粒度。
 
 ### GET `/usage/records`
 

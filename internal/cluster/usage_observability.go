@@ -2213,12 +2213,14 @@ func usageObservabilityRecordSelect() string {
 }
 
 func usageObservabilityRecordScope(scope *gorm.DB, query UsageObservabilityRecordQuery) *gorm.DB {
-	scope = scope.
-		Joins(`LEFT JOIN "billing_charge" ON "billing_charge"."usage_id" = "usage"."id"`).
-		Joins(`LEFT JOIN "api_key" ON "api_key"."api_key" = "usage"."api_key"`).
-		Joins(`LEFT JOIN "user" ON "user"."id" = COALESCE("billing_charge"."user_id", "api_key"."user_id")`).
-		Joins(usageObservabilityAuthJoins)
+	scope = usageObservabilityClientJoins(scope).Joins(usageObservabilityAuthJoins)
 	return usageObservabilityApplyRecordFilters(scope, query)
+}
+
+func usageObservabilityClientJoins(scope *gorm.DB) *gorm.DB {
+	return scope.Joins(`LEFT JOIN "billing_charge" ON "billing_charge"."usage_id" = "usage"."id"`).
+		Joins(`LEFT JOIN "api_key" ON "api_key"."api_key" = "usage"."api_key"`).
+		Joins(`LEFT JOIN "user" ON "user"."id" = COALESCE("billing_charge"."user_id", "api_key"."user_id")`)
 }
 
 type usageObservabilityRecordQueryDependencies struct {
