@@ -16,4 +16,7 @@ Do not add fields to the ordinary overview or issue one aggregate request per se
 
 ## Alternatives and reconsideration
 
-Full record downloads increase exposure and bandwidth, and paginated reads do not provide a coherent total. Per-credential queries repeat the range scan. Keep the prior decision to defer materialization and overview caching. Reassess the granularity and limits if measured production windows routinely exceed the query budget or result bound.
+A frontend-only implementation is possible. For a donut alone, `GET /usage/aggregates?group_by=credential` can return the distribution in one page for the current account count. A seven-day chart at hourly resolution would require around 168 independent aggregate queries (more for partial edges and pagination), before drilling into users, client keys or models. The aggregate API groups by one dimension at a time; independent totals do not reconstruct their intersections.
+
+Downloading records and grouping locally preserves more detail but moves the cost and exposure to the browser. With the current caps, 500,000 records would require at least 50 export requests (10,000 rows each) or 2,500 record requests (200 rows each). These are illustrative bounds, not production measurements. Independently paginated reads can also drift while new records arrive. Consider these alternatives for a small, fixed window or a distribution without drill-down.
+ Keep the prior decision to defer materialization and overview caching. Reassess the granularity and limits if measured production windows routinely exceed the query budget or result bound.
